@@ -189,6 +189,8 @@ interface AgentCommandOptions {
   // Rules added to the system (Claude Code) or developer (Codex) instructions, so they hold for every turn.
   instructions?: string | undefined;
   provider?: WorkerSource | undefined;
+  // Workers only: the folder of files attached to the task. Codex sandboxes can already read it.
+  attachments?: string | undefined;
 }
 
 interface McpCommand {
@@ -290,6 +292,8 @@ function claudeArgs(
     // worktree (git metadata included, hooks and config excluded) and the network is limited to the npm
     // registry. npm's cache moves out of ~/.npm, which the sandbox blocks, into a directory it may write.
     ...(commands === 'sandboxed' ? ['--settings', JSON.stringify(workerSandbox), '--add-dir', npmCache] : []),
+    // Attached files stay outside the worktree, so they are never committed.
+    ...(options.attachments ? ['--add-dir', options.attachments] : []),
     '--permission-mode',
     commands === 'unrestricted' ? 'bypassPermissions' : orchestrator ? 'default' : 'acceptEdits',
     ...(mcp ? ['--allowedTools', 'mcp__clqn'] : []),

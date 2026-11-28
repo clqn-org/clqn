@@ -2,6 +2,7 @@ import {
   type Actor,
   ApiError,
   chatApprovalSchema,
+  chatAttachmentLimit,
   chatBackupsInputSchema,
   chatDecisionRequestSchema,
   chatLeaseHeartbeatSchema,
@@ -30,6 +31,7 @@ import { listChatBackups, requireChatLease, setChatBackups, updateChatLease } fr
 import { chatMetrics } from '../db/chat-metrics.js';
 import {
   chatActivity,
+  chatAttachment,
   chatHistory,
   chatIdentity,
   chatInfo,
@@ -98,7 +100,19 @@ export function createChatRoutes(db: WorkspaceDb) {
   const standardLimit = requestLimit(32 * 1024);
   // Routing several work items may include a complete description for each one.
   const routeLimit = requestLimit(208 * 1024);
-  app.use('*', (c, next) => (c.req.path.endsWith('/route') ? routeLimit : standardLimit)(c, next));
+  // Messages carry their attachments as base64, which is a third larger than the files.
+  const messageLimit = requestLimit(
+    32 * 1024 + Math.ceil((chatAttachmentLimit.files * chatAttachmentLimit.bytes * 4) / 3),
+  );
+  app.use('*', (c, next) => {
+    const { path, method } = c.req;
+    const limit = path.endsWith('/route')
+      ? routeLimit
+      : method === 'POST' && path.endsWith('/chat/messages')
+        ? messageLimit
+        : standardLimit;
+    return limit(c, next);
+  });
   app.get('/', async (c) => {
     const actor = c.get('user');
     const clanId = c.req.param('clanId')!;
@@ -230,6 +244,13 @@ export function createChatRoutes(db: WorkspaceDb) {
       return sendChat(tx, actor, clanId, body);
     });
     return c.json(messageView(message), 201);
+  });
+  app.get('/attachments/:id', async (c) => {
+    const actor = c.get('user');
+    const clanId = c.req.param('clanId')!;
+    const id = uuid(c.req.param('id'));
+    await requireClan(db, actor, clanId);
+    return c.json(await chatAttachment(db, clanId, id));
   });
   app.get('/host/backups', async (c) => {
     const actor = c.get('user');

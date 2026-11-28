@@ -169,6 +169,13 @@
       "when": 1795989153522,
       "tag": "0023_agent_supported_models",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796093548465,
+      "tag": "0024_chat_attachments",
+      "breakpoints": true
     }
   ]
 }
