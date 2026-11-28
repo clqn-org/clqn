@@ -4,13 +4,17 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { chatAttachmentLimit } from '@clqn/shared';
-import { agentCommand } from '../src/agent-session.js';
+import { agentCommand, agentOutput } from '../src/agent-session.js';
 import { clipboardImage, droppedPaths, readAttachment } from '../src/attachments.js';
 
 test('dropped files paste as paths, quoted or escaped, and other text stays text', () => {
   assert.deepEqual(droppedPaths('/Users/me/My\\ Shot.png '), ['/Users/me/My Shot.png']);
   assert.deepEqual(droppedPaths('\'/tmp/a b.PDF\' "/tmp/c.jpg"'), ['/tmp/a b.PDF', '/tmp/c.jpg']);
   assert.deepEqual(droppedPaths('file:///tmp/a%20b.webp'), ['/tmp/a b.webp']);
+  const screenshot = '/var/folders/T/TemporaryItems/NSIRD_screencaptureui_A/Screenshot\\ at\\ 3.14.15\u202fPM.png';
+  assert.deepEqual(droppedPaths(screenshot), [
+    '/var/folders/T/TemporaryItems/NSIRD_screencaptureui_A/Screenshot at 3.14.15\u202fPM.png',
+  ]);
   assert.deepEqual(droppedPaths('~/shot.gif'), [join(homedir(), 'shot.gif')]);
   assert.deepEqual(droppedPaths('"C:\\Users\\me\\shot.png"', 'win32'), ['C:\\Users\\me\\shot.png']);
   for (const text of ['fix /tmp/a.png', '/tmp/notes.txt', 'shot.png', "'/tmp/a.png", '', '   '])
@@ -36,6 +40,24 @@ test('attachments read images and PDFs up to the size limit', async (t) => {
   await truncate(large, chatAttachmentLimit.bytes + 1);
   await assert.rejects(readAttachment(large), /over 5 MB/);
   assert.equal(await clipboardImage('win32'), undefined);
+});
+
+test('planning turns with images pass them to Codex as files and to Claude Code as a JSON message', () => {
+  const codex = agentCommand('codex', '/profile.json', {
+    project: '/t',
+    role: 'orchestrator',
+    images: ['/i/a.png'],
+  }).args;
+  assert.deepEqual(codex.slice(-2), ['--image=/i/a.png', '-']);
+  const claude = agentCommand('claude', '/profile.json', { project: '/t', role: 'orchestrator', jsonInput: true }).args;
+  assert.equal(claude[claude.indexOf('--input-format') + 1], 'stream-json');
+  assert.equal(claude[claude.indexOf('--output-format') + 1], 'stream-json');
+  const stream = [
+    '{"type":"system","subtype":"init"}',
+    '{"type":"assistant","message":{"usage":{"input_tokens":99}}}',
+    '{"type":"result","result":"{\\"action\\":\\"reply\\"}","usage":{"input_tokens":10,"output_tokens":5}}',
+  ].join('\n');
+  assert.deepEqual(agentOutput('claude', stream), { tokens: 15, text: '{"action":"reply"}' });
 });
 
 test('a Claude Code worker may read the attachment folder', () => {

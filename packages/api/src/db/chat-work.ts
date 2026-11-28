@@ -171,6 +171,8 @@ export async function routeChatMessage(
           workId,
           workTitle: title,
           workPosition: index + 1,
+          // Each piece carries the request's files, for its planner and worker.
+          attachments: message.attachments,
         };
       }),
     );

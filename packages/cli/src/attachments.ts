@@ -32,7 +32,8 @@ export function droppedPaths(text: string, platform = process.platform): string[
       word ??= '';
     } else if (char === '\\' && platform !== 'win32' && index + 1 < text.length) {
       word = (word ?? '') + text[++index];
-    } else if (/\s/.test(char)) {
+    } else if (/[ \t\r\n]/.test(char)) {
+      // Only ASCII whitespace separates paths: macOS screenshot names put U+202F before AM or PM.
       if (word !== undefined) words.push(word);
       word = undefined;
     } else word = (word ?? '') + char;

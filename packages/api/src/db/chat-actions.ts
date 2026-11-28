@@ -282,14 +282,9 @@ async function assignChatTask(
   });
 }
 
-// Files for a delegation: the given messages', plus every message of the work, including the request it was split from.
+// Files for a delegation: the given messages', plus those of every message in the work. Work pieces carry their
+// request's files.
 async function workAttachments(db: WorkspaceDb, clanId: string, workId: string | null, ids: (string | undefined)[]) {
-  const request = workId
-    ? db
-        .select({ id: chatMessages.replyTo })
-        .from(chatMessages)
-        .where(and(messageScope(clanId), eq(chatMessages.id, workId), isNotNull(chatMessages.workPosition)))
-    : undefined;
   const rows = await db
     .select({ attachments: chatMessages.attachments })
     .from(chatMessages)
@@ -303,7 +298,6 @@ async function workAttachments(db: WorkspaceDb, clanId: string, workId: string |
             ids.filter((id) => id !== undefined),
           ),
           workId ? or(eq(chatMessages.id, workId), eq(chatMessages.workId, workId)) : undefined,
-          request ? inArray(chatMessages.id, request) : undefined,
         ),
       ),
     )

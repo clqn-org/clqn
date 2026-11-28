@@ -140,7 +140,7 @@ export async function runChat(
   let draft = '';
   let caret = 0;
   // Files in the draft. Each is sent only while its placeholder, such as [Image #1], is still in the text.
-  let attachments: { label: string; file: ChatAttachmentInput }[] = [];
+  let attachments: { label: string; number: number; file: ChatAttachmentInput }[] = [];
   let scroll = 0;
   let maxScroll = 0;
   const older: ChatMessage[] = [];
@@ -611,9 +611,11 @@ export async function runChat(
         notice = 'No image on the clipboard';
         return;
       }
-      const number = attachments.length + 1;
+      // Forget files whose placeholder was deleted, then number after the highest one left.
+      attachments = attachments.filter(({ label }) => draft.includes(label));
+      const number = Math.max(0, ...attachments.map((attachment) => attachment.number)) + 1;
       const label = file.type === 'application/pdf' ? `[PDF #${number}: ${file.name}]` : `[Image #${number}]`;
-      attachments.push({ label, file });
+      attachments.push({ label, number, file });
       edit(`${label} `);
     } catch (error) {
       notice = help(error);

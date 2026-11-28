@@ -325,6 +325,11 @@ test('PostgreSQL: routed work gives its worker the request’s and clarification
   assert.equal((await chat(host.token, `/messages/${original.id}/route?lease=${lease}`, start)).status, 200);
   const [screen] = (await read(chat(leader.token, '/state'), chatStateSchema)).work!.ready;
   const asked = await inbox(screen);
+  // Each split piece carries the request's files for its planner.
+  assert.deepEqual(
+    asked.messages.find(({ id }) => id === screen)?.attachments?.map(({ name }) => name),
+    ['screen.png'],
+  );
   const clarify = { action: 'clarify', text: 'Which framework?', pickId: asked.pickId };
   assert.equal((await chat(host.token, `/messages/${screen}/decision?lease=${lease}`, clarify)).status, 200);
   const answer = {
