@@ -327,3 +327,28 @@ test('a queued assignment shows Cancel only when its owner can cancel it', () =>
   assert.equal(frame.lines[cancel!.row]!.slice(cancel!.column, cancel!.column + cancel!.width), 'Cancel');
   assert.match(chatFrame({ ...view, stopping: queued.taskId }).lines.join('\n'), /Cancel Queued change\?.+Y Cancel/);
 });
+
+test('a long draft wraps in the composer and keeps the caret on screen', () => {
+  const view = {
+    color: false,
+    clan: 'Test',
+    userId: 'me',
+    messages: [message],
+    hasOlder: false,
+    approval: 0,
+    approvalFocused: false,
+    columns: 40,
+    rows: 24,
+    scroll: 0,
+  };
+  const empty = chatFrame({ ...view, draft: '', caret: 0 });
+  const draft = 'word '.repeat(30).trim();
+  const frame = chatFrame({ ...view, draft, caret: draft.length });
+  // The frame keeps its height, so the transcript gives up rows to the composer.
+  assert.equal(frame.lines.length, empty.lines.length);
+  assert.ok(frame.lines.filter((line) => line.includes('word')).length >= 3, frame.lines.join('\n'));
+  assert.ok(frame.lines.every((line) => line.length <= 40));
+  const start = chatFrame({ ...view, draft, caret: 0 });
+  assert.ok(frame.cursor && start.cursor && frame.cursor.row > start.cursor.row);
+  assert.equal(start.cursor.column, frame.lines[start.cursor.row]!.indexOf('word'));
+});
