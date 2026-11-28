@@ -4,12 +4,18 @@ Maintainer notes for publishing the CLI and deploying the API and clqn.org. To r
 
 ## CLI release
 
-The npm package is `clqn-cli`; its executable is `clqn`. It bundles the CLI, MCP adapter, shared client, and runtime dependencies. The same archive goes to GitHub Releases for this repository's Homebrew tap. Keep older release assets for existing installations.
+The npm package is `clqn-cli`; its executable is `clqn`. It bundles the CLI, MCP adapter, shared client, and runtime dependencies. The same archive goes to GitHub Releases for both Homebrew taps. Keep older assets and the generated formula in this repository for legacy installs.
 
 ### Configure release access
 
 1. Under GitHub **Settings → Environments**, create `cli-release` and allow deployments from tags matching `v*`. To reserve release tags for specific maintainers, configure a `v*` tag ruleset.
 2. In the npm settings for `clqn-cli`, add a GitHub Actions trusted publisher for owner `clqn-org`, repository `clqn`, workflow filename `ci.yml`, and environment `cli-release`. The workflow uses npm's short-lived OIDC credential and GitHub's built-in token. [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
+
+### Configure the official Homebrew tap
+
+1. Under **Organization Settings → Developer settings → GitHub Apps → New GitHub App**, register a private app installed only on this account. Disable webhooks. Grant repository **Contents** and **Pull requests** read and write access.
+2. From the app's **Install App** page, choose **Only select repositories** and install it on `clqn-org/homebrew-tap`. Under **General → Private keys**, generate a key and note the **Client ID**.
+3. In **clqn → Settings → Environments → homebrew-release**, set **Deployment branches and tags** to **Selected branches and tags**, with tag pattern `v*`. Add environment variable `HOMEBREW_APP_CLIENT_ID` and environment secret `HOMEBREW_APP_PRIVATE_KEY` (the PEM contents). [Registering a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
 
 ### Prepare
 
@@ -38,7 +44,11 @@ git push origin refs/tags/v0.1.1
 
 The tag runs the full CI matrix. CLI publication waits for the database migrations and API deployment to succeed, so hosts can use the parallel orchestration API when they upgrade. The release job checks main ancestry, the packed version, and the committed formula's URL and checksum. It uploads and verifies the GitHub draft asset, publishes the same bytes to npm with provenance, then makes the release public.
 
+The **update-homebrew-tap** job starts after CLI publication succeeds. It downloads the public release archive, verifies it against the tested CI archive and the published SHA-256, then uses the generated formula to open a PR in [clqn-org/homebrew-tap](https://github.com/clqn-org/homebrew-tap). The tap's macOS and Linux jobs verify installation. Review and merge the tap PR after both pass.
+
 Rerun failed jobs for the original tag after an interruption. After the seven-day artifact retention period, rerun all jobs for the tag. A retry compares the archive with any published npm version and GitHub asset. A checksum conflict stops publication.
+
+If only **update-homebrew-tap** fails, fix the cause and rerun the failed job on the original tag run. The published CLI and API are already available. A retry reuses the version's branch or open PR and skips older releases, closed PRs, and formula updates already on tap `main`. See the [tap README](https://github.com/clqn-org/homebrew-tap#updating-the-formula) for a manual update if the original run lacks the tap job or its CI artifact has expired.
 
 ### Verify
 
@@ -46,12 +56,11 @@ Rerun failed jobs for the original tag after an interruption. After the seven-da
 npm view clqn-cli version
 npm install -g clqn-cli
 clqn --version
-brew tap clqn-org/clqn https://github.com/clqn-org/clqn
-brew install clqn-org/clqn/clqn
-brew test clqn-org/clqn/clqn
+brew install clqn-org/tap/clqn
+brew test clqn-org/tap/clqn
 ```
 
-Update the download page in the [website repository](https://github.com/clqn-org/website/blob/main/download.html).
+Verify the Homebrew version after the formula PR merges. The legacy `clqn-org/clqn/clqn` tap still uses the formula from this repository.
 
 ## API deployment
 
