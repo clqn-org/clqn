@@ -51,7 +51,9 @@ jobs:
       - run: npm run package:cli
       - run: npm run test:package
       - if: matrix.node == 22
-        run: bash scripts/publish-cli.test.sh
+        run: |
+          bash scripts/publish-cli.test.sh
+          bash scripts/update-homebrew-tap.test.sh
       - name: Save the tested CLI and Homebrew formula
         if: matrix.node == 22
         uses: actions/upload-artifact@v7
@@ -96,6 +98,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-cli.sh
+
+  update-homebrew-tap:
+    needs: release-cli
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: homebrew-release
+    permissions:
+      contents: read
+    concurrency:
+      group: clqn-homebrew-release
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: cli-release
+          path: dist
+      - name: Create a tap-only installation token
+        id: tap-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: clqn-org
+          repositories: homebrew-tap
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open the verified formula update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
+        run: bash scripts/update-homebrew-tap.sh
 
   deploy-api:
     needs: check
