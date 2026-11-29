@@ -111,16 +111,18 @@ async function getWorker(db: WorkspaceDb, clanId: string, id: string) {
     .select({
       id: agents.id,
       ownerId: agents.ownerId,
+      supportedModels: agents.supportedModels,
       active: sql<boolean>`exists (select 1 from ${credentials} where credentials.agent_id = agents.id)`,
     })
     .from(agents)
-    .where(and(eq(agents.clanId, clanId), eq(agents.id, id), eq(agents.role, 'worker')));
+    .where(and(eq(agents.clanId, clanId), eq(agents.id, id), eq(agents.role, 'worker')))
+    .for('share');
   if (!worker) throw missing('Worker');
   return worker;
 }
 
 // The share lock waits for, and then blocks, a concurrent edit of the owner's limits until commit.
-async function ownerSettings(db: WorkspaceDb, clanId: string, ownerId: string) {
+export async function ownerSettings(db: WorkspaceDb, clanId: string, ownerId: string) {
   const [owner] = await db.select().from(chatMembers).where(memberScope(clanId, ownerId)).for('share');
   return owner?.settings;
 }
@@ -132,6 +134,8 @@ async function admission(
   proposal: ChatProposal,
 ) {
   if (!worker.active) return 'The worker no longer has an active credential';
+  if (worker.supportedModels && !worker.supportedModels.includes(proposal.model ?? ''))
+    return 'This delegation’s model is no longer supported by the worker';
   const settings = await ownerSettings(db, clanId, worker.ownerId);
   if (!settings) return 'The worker owner must join the chat first';
   const models = settings.allowedModels ?? null;
@@ -287,8 +291,11 @@ export async function decideChat(
     if (!worker.active) throw conflict('Choose a worker with an active credential');
     const owner = await ownerSettings(db, clanId, worker.ownerId);
     const models = owner?.allowedModels ?? null;
-    const model = body.model ?? models?.[0] ?? null;
-    if (models && !models.includes(model!))
+    const available = worker.supportedModels?.filter((model) => !models || models.includes(model));
+    const model = body.model ?? (available ? available[0] : models?.[0]) ?? null;
+    if (worker.supportedModels && model && !worker.supportedModels.includes(model))
+      throw new ApiError(409, 'MODEL_NOT_SUPPORTED', 'The selected worker does not support this model');
+    if (models && !models.includes(model ?? ''))
       throw new ApiError(
         409,
         'MODEL_NOT_ALLOWED',
@@ -433,6 +440,28 @@ export async function reportChat(db: WorkspaceDb, actor: Actor, clanId: string, 
     });
   }
   return chatAcknowledged;
+}
+
+export async function requireChatClaimModel(
+  db: WorkspaceDb,
+  taskId: string,
+  supportedModels: string[],
+  allowedModels: string[] | null | undefined,
+) {
+  const [row] = await db
+    .select({ proposal: chatMessages.proposal })
+    .from(chatMessages)
+    .where(eq(chatMessages.taskId, taskId));
+  if (!row) return;
+  const model = row.proposal?.model ?? '';
+  if (!supportedModels.includes(model))
+    throw new ApiError(409, 'MODEL_NOT_SUPPORTED', 'This task’s approved model is no longer supported by its worker');
+  if (allowedModels && !allowedModels.includes(model))
+    throw new ApiError(
+      409,
+      'MODEL_NOT_ALLOWED',
+      'This task’s approved model is no longer allowed by the worker’s owner',
+    );
 }
 
 export async function isChatTask(db: WorkspaceDb, taskId: string) {

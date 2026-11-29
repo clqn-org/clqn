@@ -17,6 +17,7 @@ import {
   logoutSchema,
   registerAgentSchema,
   revokedAgentSchema,
+  setAgentModelsSchema,
 } from './agents.js';
 import { setAliasSchema } from './aliases.js';
 import {
@@ -418,11 +419,17 @@ export class ClqnClient {
   joinClan(code: string): Promise<Clan> {
     return this.request('/v1/invitations/join', clanSchema, joinInvitationSchema.parse({ code }));
   }
-  registerAgent(clanId: string, name: string, role: 'worker' | 'orchestrator' = 'worker', alias?: string) {
+  registerAgent(
+    clanId: string,
+    name: string,
+    role: 'worker' | 'orchestrator' = 'worker',
+    alias?: string,
+    supportedModels?: string[],
+  ) {
     return this.request(
       `/v1/clans/${encodeURIComponent(clanId)}/agents`,
       agentRegistrationSchema,
-      registerAgentSchema.parse({ name, role, alias }),
+      registerAgentSchema.parse({ name, role, alias, supportedModels }),
     );
   }
   setAgentAlias(clanId: string, agentId: string, alias: string) {
@@ -430,6 +437,13 @@ export class ClqnClient {
       `/v1/clans/${encodeURIComponent(clanId)}/agents/${encodeURIComponent(agentId)}/alias`,
       agentSchema,
       setAliasSchema.parse({ alias }),
+    );
+  }
+  setAgentModels(clanId: string, agentId: string, supportedModels: string[]) {
+    return this.request(
+      `/v1/clans/${encodeURIComponent(clanId)}/agents/${encodeURIComponent(agentId)}/models`,
+      agentSchema,
+      setAgentModelsSchema.parse({ supportedModels }),
     );
   }
   revokeAgent(clanId: string, agentId: string) {

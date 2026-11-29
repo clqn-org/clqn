@@ -16,7 +16,7 @@ import { and, eq, isNull, or, type SQL, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
-import { isChatTask } from '../db/chat-actions.js';
+import { isChatTask, ownerSettings, requireChatClaimModel } from '../db/chat-actions.js';
 import { agents, linkedRepositories, memberships } from '../db/schema.js';
 import { recordTaskIntegration, tasks } from '../db/tasks.js';
 import { appendEvent, requireClan, requirePersonal, type WorkspaceDb } from '../lib/access.js';
@@ -472,6 +472,19 @@ export function createTaskRoutes(db: WorkspaceDb) {
         .safeParse(await c.req.json().catch(() => null));
       if (!body.success) throw new ApiError(400, 'INVALID_REQUEST', 'Expected an empty JSON object');
       const task = await db.transaction(async (tx) => {
+        // Approval locks the membership and agent before the task. Use the same order for claims.
+        let supportedModels: string[] | null | undefined;
+        let allowedModels: string[] | null | undefined;
+        if (action === 'claim' && actor.agentId) {
+          await requireClan(tx, actor, clanId, 'share');
+          const [worker] = await tx
+            .select({ supportedModels: agents.supportedModels })
+            .from(agents)
+            .where(and(eq(agents.clanId, clanId), eq(agents.id, actor.agentId)))
+            .for('share');
+          supportedModels = worker?.supportedModels;
+          if (supportedModels) allowedModels = (await ownerSettings(tx, clanId, actor.id))?.allowedModels;
+        }
         const [row] = await tx.select().from(tasks).where(filter).for('update');
         if (!row) throw missingTask();
         const leaderReset = action === 'release' && !actor.agentId && membership.role === 'leader';
@@ -479,6 +492,7 @@ export function createTaskRoutes(db: WorkspaceDb) {
         if (action === 'claim') {
           if (row.assignedAgentId && row.assignedAgentId !== actor.agentId) throw conflict();
           if (!row.assignedAgentId && (await isChatTask(tx, row.id))) throw conflict();
+          if (supportedModels) await requireChatClaimModel(tx, row.id, supportedModels, allowedModels);
         } else if (!leaderReset && !ownTask(row, actor)) throw conflict();
         if (action === 'release' && row.repository?.state === 'merged')
           throw new ApiError(409, 'TASK_CONFLICT', 'Merged tasks must be completed by their owner, not released');
