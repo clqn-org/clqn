@@ -50,6 +50,8 @@ Rerun failed jobs for the original tag after an interruption. After the seven-da
 
 If only **update-homebrew-tap** fails, fix the cause and rerun the failed job on the original tag run. The published CLI and API are already available. A retry reuses the version's branch or open PR and skips older releases, closed PRs, and formula updates already on tap `main`. See the [tap README](https://github.com/clqn-org/homebrew-tap#updating-the-formula) for a manual update if the original run lacks the tap job or its CI artifact has expired.
 
+If a reused branch conflicts with tap `main`, merge tap `main` into the existing `automation/clqn-vX.Y.Z` branch and keep the formula from the original run's `cli-release` artifact. Use the official tap's header in place of the artifact's first line. Push the repaired branch and rerun **update-homebrew-tap**. An existing tap PR will pick up the repaired branch.
+
 ### Verify
 
 ```sh

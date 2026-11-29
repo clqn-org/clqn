@@ -93,13 +93,12 @@ else
   die "Cannot read tap branch $branch"
 fi
 
-if [[ -n "$pr" ]]; then
-  [[ "$changes" == "$formula" ]] || die "The open tap PR is missing its expected formula update"
-  echo "Tap PR already open: ${pr#*$'\t'}"
-  exit 0
-fi
-
+recovery="Merge tap main into $branch, keep the verified $tag formula in $formula, push the branch, and rerun the tap job."
 if [[ -z "$changes" ]]; then
+  [[ -z "$pr" ]] || die "The open tap PR is missing its expected formula update"
+  # The pending commit would replace this file on the existing branch head.
+  git diff --quiet HEAD "$head" -- "$formula" || die "$recovery"
+
   # Compare the full branch head so a concurrent change cannot enter this PR.
   contents=$(base64 < "$candidate" | tr -d '\n')
   jq -n --arg repository "$tap" --arg branch "$branch" --arg head "$head" \
@@ -112,6 +111,19 @@ if [[ -z "$changes" ]]; then
         fileChanges: {additions: [{path: $formula, contents: $contents}]}
       }}
     }' | gh api graphql --input - --jq '.data.createCommitOnBranch.commit.oid'
+else
+  # The three-dot diff validates the branch against its merge base. Check
+  # the actual merge against tap main, including the formula it would install.
+  merged=$(git merge-tree --write-tree HEAD "$head") || die "$recovery"
+  [[ "$(git diff --name-only HEAD "$merged")" == "$formula" ]] &&
+    git show "$merged:$formula" | cmp -s - "$candidate" || die "$recovery"
+fi
+
+main_ref=$(git ls-remote --exit-code origin refs/heads/main)
+[[ "${main_ref%%$'\t'*}" == "$(git rev-parse HEAD)" ]] || die "Tap main moved during this run. Rerun the tap job."
+if [[ -n "$pr" ]]; then
+  echo "Tap PR already open: ${pr#*$'\t'}"
+  exit 0
 fi
 
 gh api --method POST "repos/$tap/pulls" -f base=main -f head="$branch" \

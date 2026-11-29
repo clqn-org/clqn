@@ -26,7 +26,7 @@ echo v1.2.3 > latest
 
 git init -qb main seed
 mkdir seed/Formula
-sed 's/1\.2\.3/1.2.2/g' Formula/clqn.rb > seed/Formula/clqn.rb
+sed 's/1\.2\.3/1.2.1/g' Formula/clqn.rb > seed/Formula/clqn.rb
 git -C seed add Formula
 git -C seed commit -qm 'Initial tap'
 git clone -q --bare seed tap.git
@@ -108,12 +108,49 @@ if FAIL_COMMIT=yes bash "$update"; then exit 1; fi
 if FAIL_PR=yes bash "$update"; then exit 1; fi
 head=$(git --git-dir=tap.git rev-parse "$branch_ref")
 [[ "$head" != "$(git -C seed rev-parse HEAD)" && ! -e pr ]]
+
+# An unrelated change on main still permits reuse of the existing branch.
+echo 'Tap documentation' > seed/README.md
+git -C seed add README.md
+git -C seed commit -qm 'Update tap documentation'
+git -C seed push -q "$fixture/tap.git" main
 bash "$update"
 bash "$update" | grep -F 'Tap PR already open'
 [[ "$(git --git-dir=tap.git rev-parse "$branch_ref")" == "$head" ]]
 
+# A release landed after the branch was created. Reject it whether the PR
+# already exists or the previous attempt stopped before opening it.
+sed 's/1\.2\.3/1.2.2/g' Formula/clqn.rb > seed/Formula/clqn.rb
+git -C seed commit -qam 'Update formula to 1.2.2'
+git -C seed push -q "$fixture/tap.git" main
+if bash "$update" > trace 2>&1; then exit 1; fi
+grep -Fq 'Merge tap main into automation/clqn-v1.2.3' trace
+rm pr
+if bash "$update" > trace 2>&1; then exit 1; fi
+grep -Fq 'Merge tap main into automation/clqn-v1.2.3' trace
+[[ ! -e pr && "$(git --git-dir=tap.git rev-parse "$branch_ref")" == "$head" ]]
+
+# A stale branch without a formula commit must also stop before writing.
+initial=$(git --git-dir=tap.git rev-parse "$head^")
+git --git-dir=tap.git update-ref "$branch_ref" "$initial" "$head"
+if bash "$update" > trace 2>&1; then exit 1; fi
+grep -Fq 'Merge tap main into automation/clqn-v1.2.3' trace
+[[ ! -e pr && "$(git --git-dir=tap.git rev-parse "$branch_ref")" == "$initial" ]]
+git --git-dir=tap.git update-ref "$branch_ref" "$head" "$initial"
+
+# The documented recovery makes the branch reusable again.
+git -C seed fetch -q "$fixture/tap.git" "$branch_ref"
+git -C seed switch -q --detach FETCH_HEAD
+if git -C seed merge --no-edit main > trace 2>&1; then exit 1; fi
+git --git-dir=tap.git show "$head:Formula/clqn.rb" > seed/Formula/clqn.rb
+git -C seed add Formula
+git -C seed commit -qm 'Merge tap main and keep the verified formula'
+git -C seed push -q "$fixture/tap.git" "HEAD:$branch_ref"
+bash "$update"
+bash "$update" | grep -F 'Tap PR already open'
+
 echo $'closed\thttps://example.com/pull/1' > pr
 bash "$update" | grep -F 'The tap PR was already closed'
-git --git-dir=tap.git update-ref refs/heads/main "$head"
+git -C seed push -q "$fixture/tap.git" HEAD:main
 bash "$update" | grep -F 'Tap main already matches'
 echo 'Homebrew tap retry and checksum checks passed'
