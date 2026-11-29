@@ -219,12 +219,14 @@ export const backupHostingField = 9;
 export const deleteClanField = 10;
 export const plannerLimitField = 11;
 export const orchestratorModelField = 12;
+export const openRouterModelsField = 13;
 export const settingsFields = (
   hasInvite: boolean,
   hasBackup: boolean,
   hasDelete = false,
   hasPlanner = false,
   hasOrchestratorModel = false,
+  hasOpenRouterModels = false,
 ) => [
   0,
   1,
@@ -232,6 +234,7 @@ export const settingsFields = (
   3,
   4,
   5,
+  ...(hasOpenRouterModels ? [openRouterModelsField] : []),
   ...(hasOrchestratorModel ? [orchestratorModelField] : []),
   ...(hasInvite ? [6] : []),
   ...(hasPlanner ? [plannerLimitField] : []),
@@ -251,6 +254,7 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     settings.deleteText !== undefined,
     settings.plannerText !== undefined,
     runtime !== undefined,
+    settings.agents?.openRouterModels !== undefined,
   );
   const labels = [
     `Spawn approval   ${settings.value.approval === 'manual' ? 'Manual' : 'Automatic'}`,
@@ -274,7 +278,9 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
             ? `Enter a maximum for the clan. Auto allows up to ${defaultPlannerLimit}, depending on available memory.`
             : settings.field === orchestratorModelField
               ? 'A stronger reasoning model is recommended. Enter a model ID, or leave it blank for the default. Saving applies to new turns.'
-              : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
+              : settings.field === openRouterModelsField
+                ? 'Enter comma-separated provider/model IDs. Set CLQN_OPENROUTER_API_KEY before starting clqn. Blank turns this worker off.'
+                : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
   const hintLines = wrap(hint, columns).map((line) => paint(line, 'muted'));
   // In the smallest terminals, show the rows around the selected one when they do not all fit.
   const shownRows = Math.max(1, Math.min(fields.length, room - (notice ? 1 : 0)));
@@ -308,7 +314,9 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
               ? `Planners         ${plain(settings.plannerText ?? '') || 'Auto'}`
               : field === orchestratorModelField && runtime
                 ? `Host model       ${plain(settings.agents?.orchestratorModels[runtime] ?? '') || 'Default'} (${runtimeNames[runtime]})`
-                : labels[field]!;
+                : field === openRouterModelsField
+                  ? `OpenRouter models  ${plain(settings.agents?.openRouterModels ?? '') || 'Off'}`
+                  : labels[field]!;
       const line = clip(`${field === settings.field ? '›' : ' '} ${label}`, columns);
       return field === settings.field ? paint(line, 'accent') : line;
     }),

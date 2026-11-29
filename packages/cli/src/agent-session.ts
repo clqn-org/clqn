@@ -2,11 +2,21 @@ import { createHash } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
 import { access, readFile, stat } from 'node:fs/promises';
 import { delimiter, join, resolve } from 'node:path';
-import { agentRegistrationSchema, agentSchema, ClqnClient, modelIdSchema, type WorkerCommands } from '@clqn/shared';
+import {
+  agentRegistrationSchema,
+  agentSchema,
+  ClqnClient,
+  modelIdSchema,
+  supportedModelsSchema,
+  type WorkerCommands,
+} from '@clqn/shared';
 import { configDirectory, writePrivateJson } from './config.js';
 
 export const runtimes = ['codex', 'claude'] as const;
 export type Runtime = (typeof runtimes)[number];
+export type WorkerProvider = 'openrouter';
+export const openRouterKey = 'CLQN_OPENROUTER_API_KEY';
+export const openRouterProvider = 'clqn_openrouter';
 
 export const runtimeNames: Record<Runtime, string> = { claude: 'Claude Code', codex: 'Codex' };
 
@@ -103,6 +113,32 @@ export async function saveOrchestratorModel(
   await writePrivateJson(hostingPath(`orchestrator-model/${runtime}`, server, clanId, userId), model || null);
 }
 
+export function parseOpenRouterModels(text: string) {
+  if (!text.trim()) return [];
+  const models = text.split(',').map((model) => model.trim());
+  if (
+    !supportedModelsSchema.safeParse(models).success ||
+    models.some((model) => !/^[\w.-]+\/[\w.-]+(?::[\w.-]+)?$/.test(model) || model.startsWith('openrouter/'))
+  )
+    throw new Error('Enter up to 16 distinct OpenRouter model IDs as provider/model, separated by commas');
+  return models;
+}
+
+export async function readOpenRouterModels(server: string, clanId: string, userId: string): Promise<string[]> {
+  try {
+    const file = hostingPath('openrouter-models', server, clanId, userId);
+    const text: unknown = JSON.parse(await readFile(file, 'utf8'));
+    return typeof text === 'string' ? parseOpenRouterModels(text) : [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+export function saveOpenRouterModels(server: string, clanId: string, userId: string, models: string[]) {
+  return writePrivateJson(hostingPath('openrouter-models', server, clanId, userId), models.join(', '));
+}
+
 export type AgentProfile = {
   agentId: string;
   clanId: string;
@@ -111,10 +147,11 @@ export type AgentProfile = {
   runtime?: Runtime | undefined;
 };
 
-export function agentProfilePath(server: string, agentId: string): string {
+export function agentProfilePath(server: string, agentId: string, provider?: WorkerProvider): string {
   const origin = new URL(server).origin;
   const hash = createHash('sha256').update(origin).digest('hex');
-  return resolve(configDirectory(), 'agents', `${hash}-${agentId}.json`);
+  // Older clqn versions must never treat a provider worker as a regular Codex worker.
+  return resolve(configDirectory(), provider ? `agents-${provider}` : 'agents', `${hash}-${agentId}.json`);
 }
 
 export async function readAgentProfile(path: string): Promise<AgentProfile | undefined> {
@@ -135,8 +172,8 @@ export async function readAgentProfile(path: string): Promise<AgentProfile | und
   }
 }
 
-export async function saveAgentProfile(profile: AgentProfile): Promise<void> {
-  await writePrivateJson(agentProfilePath(profile.server, profile.agentId), profile);
+export async function saveAgentProfile(profile: AgentProfile, provider?: WorkerProvider): Promise<void> {
+  await writePrivateJson(agentProfilePath(profile.server, profile.agentId, provider), profile);
 }
 
 export interface AgentCommand {
@@ -169,6 +206,7 @@ interface AgentCommandOptions {
   live?: boolean | undefined;
   // Rules added to the system (Claude Code) or developer (Codex) instructions, so they hold for every turn.
   instructions?: string | undefined;
+  provider?: WorkerProvider | undefined;
 }
 
 interface McpCommand {
@@ -239,6 +277,17 @@ function codexExecArgs(options: AgentCommandOptions, commands: WorkerCommands, m
   ];
 }
 
+const openRouterArgs = [
+  '-c',
+  `model_provider="${openRouterProvider}"`,
+  '-c',
+  `model_providers.${openRouterProvider}={name="OpenRouter",base_url="https://openrouter.ai/api/v1",env_key="${openRouterKey}",wire_api="responses"}`,
+  '-c',
+  `shell_environment_policy.exclude=["${openRouterKey}"]`,
+  '-c',
+  'web_search="disabled"',
+];
+
 function claudeArgs(
   options: AgentCommandOptions,
   commands: WorkerCommands,
@@ -297,6 +346,16 @@ export function agentCommand(runtime: Runtime, profilePath: string, options: Age
   else runtimeArgs = codexExecArgs(options, commands, mcp);
 
   const env = { ...process.env };
+  if (options.provider) {
+    if (runtime !== 'codex' || options.role !== 'worker' || !options.model)
+      throw new Error('OpenRouter requires a Codex worker with an approved model');
+    if (!env[openRouterKey]?.trim()) throw new Error(`Set ${openRouterKey} to run the OpenRouter worker`);
+    const codexHome = resolve(configDirectory(), 'openrouter-codex');
+    mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+    env.CODEX_HOME = codexHome;
+    // exec ends in the stdin marker. Keep launch options before it in either mode.
+    runtimeArgs.splice(live ? runtimeArgs.length : runtimeArgs.length - 1, 0, ...openRouterArgs);
+  } else delete env[openRouterKey];
   if (mcp) env.CLQN_AGENT_PROFILE = profilePath;
   else delete env.CLQN_AGENT_PROFILE;
   if (runtime === 'claude' && commands === 'sandboxed') {

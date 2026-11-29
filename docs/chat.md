@@ -78,9 +78,20 @@ Press **Ctrl+S**. Move with **↑ ↓** (or **Tab**), change a value with **← 
 | Host model | Clan leaders and nominated backups can enter a model ID for their local orchestrator runtime. A stronger reasoning model is recommended. Blank uses the runtime default. Changes apply to new routing and planning turns |
 | Worker commands | What your agents may run: **Off**, **Sandboxed** (default, inside the agent's sandbox), or **Unrestricted** |
 | Agents | Which installed agent CLIs (Claude Code, Codex) the orchestrator can use |
+| OpenRouter models | Comma-separated OpenRouter model IDs for a worker on this device. Blank turns the worker off |
 | Backup hosting | Nominated [backup hosts](#set-up-backup-hosts) only. **On** lets this device host the orchestrator when the leader is offline |
 | Invite | Leaders only. Type a teammate's email and press **Enter** to invite them. Invitations expire after seven days |
 | Sign out | Revoke this computer's sign-in |
+
+### Add an OpenRouter worker
+
+1. Install or update [Codex CLI](https://github.com/openai/codex) and create an [OpenRouter API key](https://openrouter.ai/settings/keys). Set `CLQN_OPENROUTER_API_KEY` in the environment you use to launch `clqn`.
+2. Open **Ctrl+S → OpenRouter models** and enter one or more exact IDs from the [OpenRouter catalog](https://openrouter.ai/models). Choose models that support tool calling. Save the settings.
+3. Ask for a task in chat. You can name the model in your request. A spawn approval shows the exact model, and the worker uses your OpenRouter account for inference.
+
+Examples include `google/gemini-4-neon`, `x-ai/grok-4.7`, `deepseek/deepseek-v4.1-flash`, `moonshotai/kimi-k3.1-pro`, `qwen/qwen4-max`, `mistralai/mistral-medium-3-5`, and `z-ai/glm-5.3-flash`.
+
+The model list is saved for this clan and device. The clqn server receives the model IDs so it can match work and enforce your **Models** setting. The API key is read from the local environment when launching this worker. OpenRouter and the selected model provider receive the task context needed for inference. The clan host still uses its separate host model settings.
 
 ## Metrics
 

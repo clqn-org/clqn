@@ -14,7 +14,7 @@ import {
   type SendChat,
 } from '@clqn/shared';
 import type { AgentChoices } from './agent-runner.js';
-import { orchestratorRuntime, type Runtime, runtimes } from './agent-session.js';
+import { orchestratorRuntime, parseOpenRouterModels, type Runtime, runtimes } from './agent-session.js';
 import {
   backupHostingField,
   characters,
@@ -23,6 +23,7 @@ import {
   deleteClanField,
   type Frame,
   messageLines,
+  openRouterModelsField,
   orchestratorModelField,
   painter,
   plain,
@@ -89,6 +90,7 @@ export interface ChatAgents {
   choices(userId: string): Promise<AgentChoices>;
   choose(off: Runtime[]): Promise<void>;
   setOrchestratorModel(userId: string, runtime: Runtime, model: string): Promise<void>;
+  setOpenRouterModels(userId: string, models: string[]): Promise<void>;
   backupHosting(): boolean | undefined;
   setBackupHosting(enabled: boolean): Promise<void>;
   // Running tasks this member can stop, with when this machine started each.
@@ -428,6 +430,10 @@ export async function runChat(
         allowedModels: models(modelText),
       };
       const chosen = setup.agents;
+      const openRouterModels =
+        chosen?.openRouterModels !== undefined && chosen.openRouterModels !== saved?.openRouterModels
+          ? parseOpenRouterModels(chosen.openRouterModels)
+          : undefined;
       if (chosen && agents && saved) {
         for (const runtime of runtimes) {
           const model = chosen.orchestratorModels[runtime];
@@ -440,6 +446,7 @@ export async function runChat(
         setup.originalPlannerLimit = plannerLimit;
       }
       if (chosen && agents) {
+        if (openRouterModels) await agents.setOpenRouterModels(actor.id, openRouterModels);
         if (chosen.off.join() !== saved?.off.join()) await agents.choose(chosen.off);
         saved = chosen;
       }
@@ -602,6 +609,7 @@ export async function runChat(
       setup.deleteText !== undefined,
       setup.plannerText !== undefined,
       runtime !== undefined,
+      setup.agents?.openRouterModels !== undefined,
     );
     if (key.name === 'escape') {
       if (!state) {
@@ -649,6 +657,14 @@ export async function runChat(
         setup.field = fields[(fields.indexOf(setup.field) + 1) % fields.length]!;
         replaceField = true;
       }
+    } else if (setup.field === openRouterModelsField && setup.agents?.openRouterModels !== undefined) {
+      let models = setup.agents.openRouterModels;
+      if (key.name === 'backspace') models = models.slice(0, -1);
+      else if (text && /^[^\x00-\x1f\x7f-\x9f]+$/.test(text) && !key.ctrl && !key.meta)
+        models = ((replaceField ? '' : models) + text).slice(0, 3300);
+      else return;
+      setup.agents = { ...setup.agents, openRouterModels: models };
+      replaceField = false;
     } else if (setup.field === orchestratorModelField && runtime && setup.agents) {
       const choices = setup.agents;
       let model = choices.orchestratorModels[runtime];
@@ -804,7 +820,8 @@ export async function runChat(
         else if (setup?.inviteText !== undefined && setup.field === 6) {
           setup.inviteText = ((replaceField ? '' : setup.inviteText) + plain(paste).trim()).slice(0, 254);
           replaceField = false;
-        } else if (setup?.field === orchestratorModelField) setupKey(paste.trim(), {});
+        } else if (setup?.field === orchestratorModelField || setup?.field === openRouterModelsField)
+          setupKey(paste.trim(), {});
         paste = undefined;
         draw();
       } else if (paste.length < 4000) {
