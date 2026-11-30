@@ -277,11 +277,11 @@ test('PostgreSQL: shared chat, held work, owner approvals, and competing delegat
 
   assert.equal((await models(null)).status, 200);
   const anyModel = await send(member.token, 'Any model works');
-  assert.equal((await modelTask(anyModel, worker.agent.id, 'vendor/new-model')).status, 200);
+  assert.equal((await modelTask(anyModel, worker.agent.id, 'new-native-model')).status, 200);
   const defaultModel = await send(member.token, 'No model chosen');
   assert.equal((await modelTask(defaultModel, worker.agent.id)).status, 200);
   assert.deepEqual(ours((await state(member.token)).approvals, [anyModel.id, defaultModel.id]), [
-    [anyModel.id, 'vendor/new-model'],
+    [anyModel.id, 'new-native-model'],
     [defaultModel.id, null],
   ]);
 });

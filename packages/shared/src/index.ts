@@ -340,6 +340,13 @@ export class ClqnClient {
       signal,
     );
   }
+  cancelQueuedChatRun(clanId: string, taskId: string, messageId: string) {
+    return this.request(
+      `${this.chatPath(clanId)}/tasks/${encodeURIComponent(taskId)}/cancel`,
+      z.object({ ok: z.literal(true) }),
+      { messageId },
+    );
+  }
   reportChatUsage(clanId: string, taskId: string, usage: ChatUsage) {
     return this.request(
       `${this.chatPath(clanId)}/tasks/${encodeURIComponent(taskId)}/usage`,

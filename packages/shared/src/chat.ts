@@ -144,6 +144,7 @@ export const chatRunSchema = chatProposalSchema.extend({
   taskId: z.uuid(),
   // The assigned worker agent, so its owner's clqn can start it. Older servers omit it.
   workerId: z.uuid().optional(),
+  canCancel: z.boolean().optional(),
   status: z.enum(['queued', 'running', 'done', 'released']),
   tokens: tokenCount.nullable(),
   repository: taskRepositorySchema.nullish(),
@@ -242,6 +243,6 @@ export const chatMetricsSchema = z.object({
     z.object({ name: z.string(), tokens: tokenCount, reserved: tokenCount, tokenLimit: tokenCount.nullable() }),
   ),
   // Delegations sent in the window, plus any still active.
-  tasks: z.array(chatRunSchema.omit({ messageId: true, taskId: true, model: true, repository: true })),
+  tasks: z.array(chatRunSchema.omit({ messageId: true, taskId: true, model: true, repository: true, canCancel: true })),
 });
 export type ChatMetrics = z.infer<typeof chatMetricsSchema>;

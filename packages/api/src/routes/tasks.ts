@@ -492,7 +492,7 @@ export function createTaskRoutes(db: WorkspaceDb) {
         if (action === 'claim') {
           if (row.assignedAgentId && row.assignedAgentId !== actor.agentId) throw conflict();
           if (!row.assignedAgentId && (await isChatTask(tx, row.id))) throw conflict();
-          if (supportedModels) await requireChatClaimModel(tx, row.id, supportedModels, allowedModels);
+          if (row.assignedAgentId) await requireChatClaimModel(tx, row.id, supportedModels, allowedModels);
         } else if (!leaderReset && !ownTask(row, actor)) throw conflict();
         if (action === 'release' && row.repository?.state === 'merged')
           throw new ApiError(409, 'TASK_CONFLICT', 'Merged tasks must be completed by their owner, not released');

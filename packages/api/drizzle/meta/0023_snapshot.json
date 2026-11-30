@@ -143,7 +143,7 @@
         },
         "agents_supported_models_workers": {
           "name": "agents_supported_models_workers",
-          "value": "\"agents\".\"supported_models\" IS NULL OR (\"agents\".\"role\" = 'worker' AND cardinality(\"agents\".\"supported_models\") BETWEEN 1 AND 16)"
+          "value": "\"agents\".\"supported_models\" IS NULL OR (\"agents\".\"role\" = 'worker' AND cardinality(\"agents\".\"supported_models\") <= 16)"
         }
       },
       "isRLSEnabled": false

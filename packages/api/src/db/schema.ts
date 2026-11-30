@@ -73,7 +73,7 @@ export const agents = pgTable(
     check('agents_role_valid', sql`${table.role} IN ('worker', 'orchestrator')`),
     check(
       'agents_supported_models_workers',
-      sql`${table.supportedModels} IS NULL OR (${table.role} = 'worker' AND cardinality(${table.supportedModels}) BETWEEN 1 AND 16)`,
+      sql`${table.supportedModels} IS NULL OR (${table.role} = 'worker' AND cardinality(${table.supportedModels}) <= 16)`,
     ),
     uniqueIndex('agents_clan_alias_idx').on(table.clanId, table.alias),
     uniqueIndex('agents_one_orchestrator_per_owner')
