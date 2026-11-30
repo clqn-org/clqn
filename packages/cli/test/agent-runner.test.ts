@@ -738,6 +738,72 @@ test('an approved worker receives a follow-up in its current process before comp
   assert.equal(reports[0]?.result?.text, 'Added support for the older runtime');
 });
 
+test('a worker that spends past the member’s token limit is stopped and its usage reported', async (t) => {
+  const f = await fixture(t);
+  const workerId = randomUUID();
+  const taskId = randomUUID();
+  await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'claude' });
+  const transitions: string[] = [];
+  const reports: ChatUsage[] = [];
+  const api = {
+    whoami: async () => ({ id: userId, email: 'member@example.com' }),
+    listAgents: async () => ({ agents: [agent(workerId, 'worker')] }),
+  } as unknown as ClqnClient;
+  const workerApi = {
+    transitionTask: async (_clan: string, _id: string, action: string) => transitions.push(action),
+    task: async () => ({ id: taskId, description: 'A task estimated far too low' }),
+    reportChatUsage: async (_clan: string, _id: string, usage: ChatUsage) => reports.push(usage),
+    chatFollowups: async (_clan: string, _id: string, after: number) => ({ messages: [], next: after }),
+  } as unknown as ClqnClient;
+  const runner = startAgentRunner({
+    api,
+    server,
+    clanId,
+    project: f.directory,
+    spawn: f.spawn,
+    runtimes: async () => ['claude'],
+    agentClient: () => workerApi,
+    workspace: async () => f.directory,
+  });
+  t.after(() => runner.stop());
+  runner.update(
+    chatState({
+      settings: { approval: 'automatic', tokenLimit: 1000, agentLimit: null, allowedModels: null, commands: 'sandboxed' },
+      usage: { tokens: 800, reserved: 1, agents: 1 },
+      orchestration: { activeHost: 'leader@example.com', backup: false, eligible: false },
+      work: { pending: null, ready: [] },
+      runs: [
+        {
+          messageId: randomUUID(),
+          title: 'Small fix',
+          worker: 'Claude Code',
+          workerId,
+          estimatedTokens: 1,
+          taskId,
+          status: 'queued',
+          tokens: null,
+        },
+      ],
+    }),
+  );
+  await until(() => f.spawned.length === 1);
+  const { child } = f.spawned[0]!;
+  const call = (id: string) =>
+    child.stdout.write(
+      `${JSON.stringify({ type: 'assistant', message: { id, usage: { input_tokens: 90, output_tokens: 10 } } })}\n`,
+    );
+  call('msg_1');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(child.killed, false, '900 of 1,000 tokens is still within the limit');
+  call('msg_2');
+  call('msg_3');
+  await until(() => transitions.length === 2);
+  assert.ok(child.killed);
+  assert.deepEqual(transitions, ['claim', 'release']);
+  assert.deepEqual(reports, [{ tokens: 300 }]);
+  assert.equal(runner.status(), 'Small fix failed · Stopped at your token limit');
+});
+
 test('a finished provider worker reuses its PR after a failed report and a restart with the provider disabled', async (t) => {
   const f = await fixture(t);
   const workerId = randomUUID();

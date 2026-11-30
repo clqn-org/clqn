@@ -403,7 +403,11 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   const attempted = new Set<string>();
   const modelClaims = new Map<string, number>();
   // Workers running on this machine, by task.
-  const workers = new Map<string, { messageId: string; since: number; child?: ChildProcess; stopped: boolean }>();
+  // tokens is a running worker's usage that the API has not counted yet.
+  const workers = new Map<
+    string,
+    { messageId: string; since: number; child?: ChildProcess; stopped: boolean; tokens: number }
+  >();
   const publicationRetry = new Map<string, number>();
   const publicationAbort = new AbortController();
   let connections: Awaited<ReturnType<typeof prepare>> | undefined;
@@ -451,11 +455,12 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       instructions?: string;
       signal?: AbortSignal;
       updates?: WorkerUpdates | undefined;
+      overLimit?: ((tokens: number) => boolean) | undefined;
       // A worker's job can be stopped while the log opens.
       job?: { stopped: boolean; child?: ChildProcess };
     } = {},
   ) {
-    const { model, commands, instructions, signal, updates, job } = launchOptions;
+    const { model, commands, instructions, signal, updates, overLimit, job } = launchOptions;
     const provider = connection.provider;
     const command = agentCommand(connection.runtime, connection.path, {
       project: cwd,
@@ -487,6 +492,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           model,
           commands,
           provider,
+          overLimit,
         });
         log.write(`\n--- exit ${result.ok ? 'completed' : (result.output.error ?? 'session failed')}\n`);
         return result;
@@ -768,10 +774,11 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     if (connection.provider && choice?.source !== connection.provider) return;
     attempted.add(run.messageId);
     const retryingModelClaim = modelClaims.delete(run.messageId);
-    const job: { messageId: string; since: number; child?: ChildProcess; stopped: boolean } = {
+    const job: { messageId: string; since: number; child?: ChildProcess; stopped: boolean; tokens: number } = {
       messageId: run.messageId,
       since: now(),
       stopped: false,
+      tokens: 0,
     };
     workers.set(run.taskId, job);
     const { clanId } = options;
@@ -800,6 +807,10 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
               model: choice?.model ?? run.model,
               commands,
               updates: live ? (after, signal) => api.chatFollowups(clanId, run.taskId, after, signal) : undefined,
+              overLimit(tokens) {
+                job.tokens = tokens;
+                return overTokenLimit();
+              },
               job,
             },
           );
@@ -829,6 +840,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           }
           if (!pending && (usage.tokens > earlier || usage.result))
             await api.reportChatUsage(clanId, run.taskId, usage).catch(() => undefined);
+          job.tokens = 0;
           if (job.stopped && !stopped) problem = `${run.title} stopped · ask the orchestrator to continue it`;
           else if (!ok && !stopped && !problem?.startsWith('Install'))
             problem = `${run.title} failed · ${output.error ?? `see ${join(configDirectory(), 'logs', `worker-${run.taskId}.log`)}`}`;
@@ -854,6 +866,16 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         }
       })(),
     );
+  }
+
+  // Admission checks the planner's estimate. This checks what running workers actually spend, against the
+  // member's current limit, so one run cannot go far past it.
+  function overTokenLimit() {
+    const limit = latest?.settings.tokenLimit;
+    if (limit === null || limit === undefined) return false;
+    let tokens = latest?.usage.tokens ?? 0;
+    for (const job of workers.values()) tokens += job.tokens;
+    return tokens > limit;
   }
 
   function stoppable() {
