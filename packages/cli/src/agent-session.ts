@@ -4,6 +4,8 @@ import { access, readFile, stat } from 'node:fs/promises';
 import { delimiter, join, resolve } from 'node:path';
 import { agentRegistrationSchema, agentSchema, ClqnClient, modelIdSchema, type WorkerCommands } from '@clqn/shared';
 import { configDirectory, writePrivateJson } from './config.js';
+import { parseWorkerModels, type WorkerModel, type WorkerSource } from './worker-models.js';
+import { applyWorkerProvider, stripWorkerProviderKeys } from './worker-providers.js';
 
 export const runtimes = ['codex', 'claude'] as const;
 export type Runtime = (typeof runtimes)[number];
@@ -103,6 +105,22 @@ export async function saveOrchestratorModel(
   await writePrivateJson(hostingPath(`orchestrator-model/${runtime}`, server, clanId, userId), model || null);
 }
 
+export async function readWorkerModels(server: string, clanId: string, userId: string): Promise<WorkerModel[]> {
+  for (const directory of ['worker-models', 'openrouter-models']) {
+    try {
+      const text: unknown = JSON.parse(await readFile(hostingPath(directory, server, clanId, userId), 'utf8'));
+      return typeof text === 'string' ? parseWorkerModels(text) : [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return [];
+}
+
+export function saveWorkerModels(server: string, clanId: string, userId: string, models: WorkerModel[]) {
+  return writePrivateJson(hostingPath('worker-models', server, clanId, userId), models.map(({ id }) => id).join(', '));
+}
+
 export type AgentProfile = {
   agentId: string;
   clanId: string;
@@ -111,10 +129,11 @@ export type AgentProfile = {
   runtime?: Runtime | undefined;
 };
 
-export function agentProfilePath(server: string, agentId: string): string {
+export function agentProfilePath(server: string, agentId: string, provider?: WorkerSource): string {
   const origin = new URL(server).origin;
   const hash = createHash('sha256').update(origin).digest('hex');
-  return resolve(configDirectory(), 'agents', `${hash}-${agentId}.json`);
+  // Older clqn versions must never treat a provider worker as a regular Codex worker.
+  return resolve(configDirectory(), provider ? `agents-${provider}` : 'agents', `${hash}-${agentId}.json`);
 }
 
 export async function readAgentProfile(path: string): Promise<AgentProfile | undefined> {
@@ -135,8 +154,8 @@ export async function readAgentProfile(path: string): Promise<AgentProfile | und
   }
 }
 
-export async function saveAgentProfile(profile: AgentProfile): Promise<void> {
-  await writePrivateJson(agentProfilePath(profile.server, profile.agentId), profile);
+export async function saveAgentProfile(profile: AgentProfile, provider?: WorkerSource): Promise<void> {
+  await writePrivateJson(agentProfilePath(profile.server, profile.agentId, provider), profile);
 }
 
 export interface AgentCommand {
@@ -169,6 +188,7 @@ interface AgentCommandOptions {
   live?: boolean | undefined;
   // Rules added to the system (Claude Code) or developer (Codex) instructions, so they hold for every turn.
   instructions?: string | undefined;
+  provider?: WorkerSource | undefined;
 }
 
 interface McpCommand {
@@ -297,6 +317,11 @@ export function agentCommand(runtime: Runtime, profilePath: string, options: Age
   else runtimeArgs = codexExecArgs(options, commands, mcp);
 
   const env = { ...process.env };
+  if (options.provider) {
+    if (runtime !== 'codex' || options.role !== 'worker' || !options.model)
+      throw new Error('This provider requires a Codex worker with an approved model');
+    applyWorkerProvider(options.provider, runtimeArgs, env, live);
+  } else stripWorkerProviderKeys(env);
   if (mcp) env.CLQN_AGENT_PROFILE = profilePath;
   else delete env.CLQN_AGENT_PROFILE;
   if (runtime === 'claude' && commands === 'sandboxed') {

@@ -67,6 +67,8 @@ Everyone freely prompts the orchestrator. When the orchestrator wants to start a
 
 Press <kbd>Ctrl</kbd>+<kbd>S</kbd> for settings and <kbd>Ctrl</kbd>+<kbd>G</kbd> for graphs and metrics. See the [chat guide](docs/chat.md) for every key.
 
+Members can [connect worker models](docs/chat.md#connect-worker-models) from DeepSeek, Kimi, Grok, and other direct providers, or use Gemini through OpenRouter. Workers run on the member’s machine after approval in chat.
+
 ## Documentation
 
 - [Getting started](docs/index.md) · [Chat and keys](docs/chat.md) · [Commands](docs/commands.md)

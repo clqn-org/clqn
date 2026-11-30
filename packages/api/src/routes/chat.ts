@@ -17,7 +17,15 @@ import { type Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import { chatMembers, chats } from '../db/chat.js';
-import { approveChat, decideChat, reportChat, requireChat, requireChatMember, sendChat } from '../db/chat-actions.js';
+import {
+  approveChat,
+  cancelQueuedChatRun,
+  decideChat,
+  reportChat,
+  requireChat,
+  requireChatMember,
+  sendChat,
+} from '../db/chat-actions.js';
 import { listChatBackups, requireChatLease, setChatBackups, updateChatLease } from '../db/chat-host.js';
 import { chatMetrics } from '../db/chat-metrics.js';
 import {
@@ -155,7 +163,7 @@ export function createChatRoutes(db: WorkspaceDb) {
     const [identity, history, activity, usage, mergeQueue, priority, work] = await Promise.all([
       chatIdentity(db, clanId, actor.id),
       chatHistory(db, clanId),
-      chatActivity(db, clanId, actor.id),
+      chatActivity(db, clanId, actor),
       chatUsage(db, clanId, actor.id),
       membership.role === 'leader' ? chatMergeQueue(db, clanId) : undefined,
       forcePending(db, clanId),
@@ -244,7 +252,7 @@ export function createChatRoutes(db: WorkspaceDb) {
         await requireChatLease(tx, actor, clanId, c.get('tokenHash'), leaseId, workId !== undefined);
         const inbox = await chatWorkInbox(tx, clanId, workId === undefined ? undefined : uuid(workId));
         if (workId !== undefined) return inbox;
-        const { runs } = await chatActivity(tx, clanId, actor.id);
+        const { runs } = await chatActivity(tx, clanId, actor);
         return { ...inbox, runs };
       }),
     );
@@ -286,6 +294,20 @@ export function createChatRoutes(db: WorkspaceDb) {
         await requireClan(tx, actor, clanId, 'share');
         await requireChat(tx, clanId, true);
         return approveChat(tx, actor, clanId, id, approve);
+      }),
+    );
+  });
+  app.post('/tasks/:taskId/cancel', async (c) => {
+    const actor = c.get('user');
+    const clanId = c.req.param('clanId')!;
+    requirePersonal(actor);
+    const taskId = uuid(c.req.param('taskId'));
+    const { messageId } = await parse(c, z.object({ messageId: z.uuid() }).strict());
+    return c.json(
+      await db.transaction(async (tx) => {
+        await requireClan(tx, actor, clanId, 'share');
+        await requireChat(tx, clanId, true);
+        return cancelQueuedChatRun(tx, actor, clanId, taskId, messageId);
       }),
     );
   });

@@ -10,6 +10,7 @@ import {
   settingsFields,
   settingsLines,
   threaded,
+  workerModelsField,
 } from '../src/chat-view.js';
 
 const message: ChatMessage = {
@@ -77,6 +78,28 @@ test('host settings show the orchestrator model and recommend stronger reasoning
   assert.doesNotMatch(render({}), /Host model/);
   assert.match(render({ orchestratorRuntime: 'codex' }), /› Host model       Default \(Codex\)/);
   assert.match(render({ orchestratorRuntime: 'claude' }), /A stronger reasoning model is recommended/);
+});
+
+test('worker model settings are separate from the host model', () => {
+  const settings = {
+    value: defaultChatSettings,
+    tokenText: '',
+    agentText: '',
+    modelText: '',
+    field: workerModelsField,
+    action: 'Save settings',
+    orchestratorRuntime: 'codex' as const,
+    agents: {
+      installed: ['codex' as const],
+      off: [],
+      orchestratorModels: { codex: 'host-model', claude: '' },
+      workerModels: 'openrouter:google/gemini-test, deepseek:deepseek-flash',
+    },
+  };
+  const lines = settingsLines(settings, 90, painter(false), 24, '').join('\n');
+  assert.match(lines, /› Worker models +openrouter:google\/gemini-test, deepseek:deepseek-flash/);
+  assert.match(lines, /Host model +host-model/);
+  assert.match(lines, /source:model/);
 });
 
 test('answers sit right below the message they answer', () => {
@@ -227,4 +250,53 @@ test('this member’s running agents show a clickable Stop with their run time, 
       .includes('Theirs?'),
     false,
   );
+});
+
+test('a queued assignment shows Cancel only when its owner can cancel it', () => {
+  const queued = {
+    messageId: 'message',
+    taskId: 'task',
+    title: 'Queued change',
+    worker: 'DeepSeek',
+    estimatedTokens: 500,
+    status: 'queued' as const,
+    tokens: null,
+    canCancel: true,
+  };
+  const view = {
+    columns: 120,
+    rows: 24,
+    color: false,
+    clan: 'Test',
+    userId: 'me',
+    state: {
+      messages: [],
+      before: null,
+      session: { host: 'lead@example.com', clan: 'Test' },
+      settings: { approval: 'manual', tokenLimit: null, agentLimit: null, allowedModels: null, commands: 'sandboxed' },
+      approvals: [],
+      questions: [],
+      runs: [queued, { ...queued, taskId: 'other', canCancel: false }],
+      queued: 1,
+      running: 0,
+      usage: { tokens: 0, reserved: 500, agents: 0 },
+    } satisfies ChatState,
+    messages: [],
+    draft: '',
+    caret: 0,
+    scroll: 0,
+    hasOlder: false,
+    approval: 0,
+    approvalFocused: false,
+    stoppable: new Map([
+      [queued.taskId, undefined],
+      ['other', undefined],
+    ]),
+  };
+  const frame = chatFrame(view);
+  assert.equal(frame.stops?.length, 1);
+  const [cancel] = frame.stops!;
+  assert.equal(cancel?.taskId, queued.taskId);
+  assert.equal(frame.lines[cancel!.row]!.slice(cancel!.column, cancel!.column + cancel!.width), 'Cancel');
+  assert.match(chatFrame({ ...view, stopping: queued.taskId }).lines.join('\n'), /Cancel Queued change\?.+Y Cancel/);
 });

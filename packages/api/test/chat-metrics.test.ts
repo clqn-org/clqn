@@ -61,7 +61,7 @@ test('PostgreSQL: chat metrics aggregate tokens, agents, members, tasks, and que
   await sql`update chat_messages set created_at = decided_at - interval '30 seconds' where id = ${work.id}`;
   assert.equal((await chat(member.token, `/messages/${work.id}/approval`, { approve: true })).status, 200);
   const [task] = await sql<{ id: string }[]>`select task_id as id from chat_messages where id = ${work.id}`;
-  assert.equal((await request(worker.token, `/tasks/${task!.id}/claim`, {})).status, 200);
+  assert.equal((await request(worker.token, `/tasks/${task!.id}/claim`, { messageId: work.id })).status, 200);
   const running = await metrics('24h');
   assert.equal(running.agents.at(-1), 1);
   assert.equal(running.tasks[0]?.status, 'running');

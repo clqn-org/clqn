@@ -8,14 +8,15 @@ import { delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test, { type TestContext } from 'node:test';
 import { promisify } from 'node:util';
-import type {
-  ChatRun,
-  ChatState,
-  ChatUsage,
-  ClqnClient,
-  RepositoryInput,
-  RepositoryReport,
-  TaskRepository,
+import {
+  ApiError,
+  type ChatRun,
+  type ChatState,
+  type ChatUsage,
+  type ClqnClient,
+  type RepositoryInput,
+  type RepositoryReport,
+  type TaskRepository,
 } from '@clqn/shared';
 import { startAgentRunner } from '../src/agent-runner.js';
 import {
@@ -28,6 +29,8 @@ import {
   saveAgentProfile,
   saveBackupHosting,
 } from '../src/agent-session.js';
+import { parseWorkerModels } from '../src/worker-models.js';
+import { workerProviders } from '../src/worker-providers.js';
 
 const server = 'http://127.0.0.1:9';
 const clanId = randomUUID();
@@ -735,9 +738,17 @@ test('an approved worker receives a follow-up in its current process before comp
   assert.equal(reports[0]?.result?.text, 'Added support for the older runtime');
 });
 
-test('a finished worker publishes its exact commit and reuses the PR after a failed API report and chat restart', async (t) => {
+test('a finished provider worker reuses its PR after a failed report and a restart with the provider disabled', async (t) => {
   const f = await fixture(t);
   const workerId = randomUUID();
+  const model = 'deepseek:deepseek-flash';
+  const key = workerProviders.deepseek.keyEnv;
+  const previousKey = process.env[key];
+  process.env[key] = 'test-provider-key';
+  t.after(() => {
+    if (previousKey === undefined) delete process.env[key];
+    else process.env[key] = previousKey;
+  });
   const taskId = randomUUID();
   const branch = `clqn/task-${taskId}`;
   const slug = 'test/project';
@@ -804,10 +815,15 @@ switch (process.argv[3]) {
     process.env.PATH = previousPath;
   });
 
-  await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'codex' });
+  await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'codex' }, 'deepseek');
+  let supportedModels = [model];
   const api = {
     whoami: async () => ({ id: userId, email: 'member@example.com' }),
-    listAgents: async () => ({ agents: [agent(workerId, 'worker')] }),
+    listAgents: async () => ({ agents: [{ ...agent(workerId, 'worker'), supportedModels }] }),
+    setAgentModels: async (_clan: string, id: string, models: string[]) => {
+      assert.equal(id, workerId);
+      supportedModels = models;
+    },
     members: async () => ({ members: [{ userId, role: 'member' }] }),
     repositories: async () => ({ repositories: [{ slug }] }),
   } as unknown as ClqnClient;
@@ -817,6 +833,7 @@ switch (process.argv[3]) {
   const transitions: string[] = [];
   const results = new Map<string, string>();
   const workerApi = {
+    whoami: async () => ({ agentId: workerId }),
     transitionTask: async (_clan: string, _task: string, action: string) => transitions.push(action),
     task: async () => ({ status: 'claimed', ownerAgentId: workerId, description: 'Fix the project', repository }),
     bindChatTaskRepository: async (_clan: string, _task: string, input: RepositoryInput) => {
@@ -855,13 +872,17 @@ switch (process.argv[3]) {
       spawn: f.spawn,
       runtimes: async () => ['codex'],
       now: f.now,
-      agentClient: () => workerApi,
+      agentClient: (profile) => {
+        assert.equal(profile.token, token('w'));
+        return workerApi;
+      },
     });
   const run: ChatRun = {
     messageId: randomUUID(),
     title: 'Fix project',
-    worker: 'Codex',
+    worker: 'DeepSeek',
     workerId,
+    model,
     estimatedTokens: 100,
     taskId,
     status: 'queued',
@@ -869,6 +890,8 @@ switch (process.argv[3]) {
   };
   const first = start();
   t.after(() => first.stop());
+  await first.choose(['codex']);
+  await first.setWorkerModels(userId, parseWorkerModels(model));
   first.update(chatState({ runs: [run] }));
   await until(() => f.spawned.length === 1);
   const { cwd, child } = f.spawned[0]!;
@@ -878,7 +901,10 @@ switch (process.argv[3]) {
   assert.equal(reportCount, 1);
   assert.deepEqual(transitions, ['claim']);
   assert.deepEqual([...results.values()], ['Fixed it.']);
+  await first.setWorkerModels(userId, []);
+  await until(() => supportedModels.length === 0);
   await first.stop();
+  delete process.env[key];
 
   const resumed = start();
   t.after(() => resumed.stop());
@@ -897,6 +923,8 @@ switch (process.argv[3]) {
   const firstHead = repository!.headSha;
   repository = { ...repository!, state: 'pending' };
   const followUp: ChatRun = { ...run, messageId: randomUUID(), title: 'Address review', tokens: 30, repository };
+  process.env[key] = 'test-provider-key';
+  await resumed.setWorkerModels(userId, parseWorkerModels(model));
   resumed.update(chatState({ runs: [followUp] }));
   await until(() => f.spawned.length === 2);
   assert.equal(await realpath(f.spawned[1]!.cwd), await realpath(cwd));
@@ -1110,7 +1138,12 @@ test('each installed agent that is on becomes a worker; turning one off revokes 
   });
   t.after(() => runner.stop());
 
-  const choices = { installed: ['codex', 'claude'], off: [], orchestratorModels: { codex: '', claude: '' } };
+  const choices = {
+    installed: ['codex', 'claude'],
+    off: [],
+    orchestratorModels: { codex: '', claude: '' },
+    workerModels: '',
+  };
   assert.deepEqual(await runner.choices(userId), choices);
   runner.update(chatState());
   await until(() => calls.length === 1);
@@ -1126,6 +1159,144 @@ test('each installed agent that is on becomes a worker; turning one off revokes 
   await until(() => calls.length === 3);
   assert.equal(calls[2], 'rotate codex');
   assert.deepEqual(await runner.choices(userId), choices);
+});
+
+test('configured direct and gateway workers advertise their own models and start only approved work', async (t) => {
+  const f = await fixture(t);
+  const keys = [workerProviders.openrouter.keyEnv, workerProviders.deepseek.keyEnv];
+  const previous = keys.map((key) => process.env[key]);
+  process.env[keys[0]!] = 'test-gateway-key';
+  process.env[keys[1]!] = 'test-direct-key';
+  t.after(() => {
+    keys.forEach((key, index) => {
+      if (previous[index] === undefined) delete process.env[key];
+      else process.env[key] = previous[index];
+    });
+  });
+  const models = parseWorkerModels('openrouter:google/gemini-test, deepseek:deepseek-flash');
+  assert.throws(() => parseWorkerModels('openrouter/auto'));
+  const registered = new Map<string, ReturnType<typeof agent> & { supportedModels: string[] }>();
+  const transitions: string[] = [];
+  const reports: ChatUsage[] = [];
+  const canceled: [string, string][] = [];
+  const claims: (string | undefined)[] = [];
+  let deepSeekWithdrawals = 0;
+  let missingCapability = true;
+  const api = {
+    whoami: async () => ({ id: userId, email: 'member@example.com' }),
+    listAgents: async () => ({ agents: [...registered.values()] }),
+    registerAgent: async (_clan: string, name: string, role: 'worker', _alias: string, supportedModels: string[]) => {
+      assert.equal(role, 'worker');
+      const worker = { ...agent(randomUUID(), role), name, supportedModels };
+      registered.set(worker.id, worker);
+      return { agent: worker, token: token('r') };
+    },
+    setAgentModels: async (_clan: string, workerId: string, supportedModels: string[]) => {
+      const worker = registered.get(workerId)!;
+      if (!supportedModels.length && worker.name.startsWith('DeepSeek') && ++deepSeekWithdrawals === 1)
+        throw new Error('Temporary withdrawal failure');
+      registered.set(workerId, { ...worker, supportedModels });
+    },
+    cancelQueuedChatRun: async (_clan: string, taskId: string, messageId: string) => {
+      canceled.push([taskId, messageId]);
+    },
+  } as unknown as ClqnClient;
+  const workerApi = {
+    transitionTask: async (_clan: string, _task: string, action: string, messageId?: string) => {
+      transitions.push(action);
+      if (action === 'claim') claims.push(messageId);
+      if (missingCapability) throw new ApiError(409, 'MODEL_NOT_SUPPORTED', 'Model temporarily unavailable');
+    },
+    task: async () => ({ description: 'Run the approved task' }),
+    reportChatUsage: async (_clan: string, _task: string, usage: ChatUsage) => reports.push(usage),
+  } as unknown as ClqnClient;
+  const runner = startAgentRunner({
+    api,
+    server,
+    clanId,
+    project: f.directory,
+    spawn: f.spawn,
+    runtimes: async () => ['codex'],
+    agentClient: () => workerApi,
+    now: f.now,
+    workspace: async () => f.directory,
+  });
+  t.after(() => runner.stop());
+  await runner.choose(['codex']);
+  await runner.setWorkerModels(userId, models);
+  runner.update(chatState());
+  await until(() => registered.size === 2);
+  assert.equal(f.spawned.length, 0);
+  assert.equal((await runner.choices(userId)).workerModels, models.map(({ id }) => id).join(', '));
+  assert.deepEqual(
+    [...registered.values()].map(({ supportedModels }) => supportedModels),
+    models.map(({ id }) => [id]),
+  );
+  const id = [...registered.values()].find(({ name }) => name.startsWith('DeepSeek'))!.id;
+
+  const run: ChatRun = {
+    messageId: randomUUID(),
+    title: 'Work',
+    worker: 'DeepSeek',
+    workerId: id,
+    taskId: randomUUID(),
+    estimatedTokens: 500,
+    model: models[1]?.id,
+    status: 'queued',
+    tokens: null,
+    canCancel: true,
+  };
+  const queued = chatState({ runs: [run] });
+  runner.update(queued);
+  await until(() => Boolean(runner.status()?.includes('Model temporarily unavailable')));
+  assert.deepEqual(transitions, ['claim']);
+  assert.equal(f.spawned.length, 0);
+  missingCapability = false;
+  runner.update(queued);
+  assert.deepEqual(transitions, ['claim'], 'a rejected claim backs off before retrying');
+  f.advance(5000);
+  runner.update(queued);
+  await until(() => f.spawned.length === 1);
+  const worker = f.spawned[0]!;
+  assert.deepEqual(transitions, ['claim', 'claim']);
+  assert.deepEqual(claims, [run.messageId, run.messageId]);
+  assert.doesNotMatch(runner.status() ?? '', /Model temporarily unavailable/);
+  assert.equal(worker.args[worker.args.indexOf('-m') + 1], models[1]?.model);
+  assert.ok(worker.args.includes(`shell_environment_policy.exclude=["${keys[1]}"]`));
+  assert.equal(worker.env[keys[0]!], undefined);
+  assert.equal(worker.env[keys[1]!], 'test-direct-key');
+  assert.equal(worker.env.CLQN_AGENT_PROFILE, agentProfilePath(server, id, 'deepseek'));
+  assert.equal(worker.env.CODEX_HOME, join(f.directory, 'deepseek-codex'));
+  assert.ok(worker.args.every((arg) => !arg.includes('test-direct-key')));
+  assert.equal(
+    agentCommand('codex', '/profile', { project: '/project', role: 'orchestrator' }).env[keys[1]!],
+    undefined,
+  );
+  await runner.setWorkerModels(userId, []);
+  await until(() => Boolean(runner.status()?.includes('Temporary withdrawal failure')));
+  assert.equal(deepSeekWithdrawals, 1);
+  assert.deepEqual(registered.get(id)?.supportedModels, [run.model]);
+  assert.ok([...registered.values()].every(({ active }) => active));
+  assert.equal(worker.child.killed, false);
+  worker.child.finish(0, '{"type":"turn.completed","usage":{"input_tokens":25,"output_tokens":5}}');
+  await until(() => transitions.includes('complete'));
+  assert.deepEqual(reports, [{ tokens: 30 }]);
+
+  const nextRun = { ...run, taskId: randomUUID(), messageId: randomUUID() };
+  runner.update(chatState({ runs: [nextRun] }));
+  assert.equal(f.spawned.length, 1);
+  assert.equal(runner.stoppable().has(nextRun.taskId), true);
+  assert.match(await runner.stopRun(nextRun.taskId, nextRun.messageId, true), /canceled/);
+  assert.deepEqual(canceled, [[nextRun.taskId, nextRun.messageId]]);
+  f.advance(59_999);
+  runner.update(chatState({ runs: [nextRun] }));
+  assert.equal(deepSeekWithdrawals, 1);
+  assert.deepEqual(transitions, ['claim', 'claim', 'complete']);
+  f.advance(1);
+  runner.update(chatState());
+  await until(() => [...registered.values()].every(({ supportedModels }) => supportedModels.length === 0));
+  assert.equal(deepSeekWithdrawals, 2);
+  assert.ok([...registered.values()].every(({ active }) => active));
 });
 
 test('workers run commands as the member allows: off, sandboxed by default, or unrestricted', async (t) => {

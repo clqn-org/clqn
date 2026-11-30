@@ -137,6 +137,56 @@ test('planning responds to host memory and the leader’s ceiling', async () => 
   await Promise.all(tasks);
 });
 
+test('planning offers the models supported by the worker and allowed by its owner', async () => {
+  const workId = randomUUID();
+  const worker = { id: randomUUID(), role: 'worker', name: 'OpenRouter' };
+  const other = { ...worker, id: randomUUID() };
+  const gemini = 'google/gemini-test';
+  const deepseek = 'deepseek/deepseek-test';
+  const tasks: Promise<void>[] = [];
+  let candidates: unknown;
+  const coordinator = createOrchestration(
+    randomUUID(),
+    Date.now,
+    () => {},
+    (task) => tasks.push(task),
+  );
+  coordinator.update(
+    { pending: null, ready: [workId] },
+    [],
+    {
+      api: {
+        chatInbox: async () => ({
+          next: message(workId, `Use ${gemini}`),
+          pickId: randomUUID(),
+          messages: [],
+          workItem: { id: workId, title: 'Task', status: 'queued' },
+        }),
+        listAgents: async () => ({
+          agents: [
+            { ...worker, supportedModels: [gemini, deepseek], allowedModels: [gemini] },
+            { ...other, supportedModels: [deepseek], allowedModels: [gemini] },
+            { ...other, id: randomUUID(), supportedModels: [], allowedModels: [gemini] },
+            { ...other, id: randomUUID(), allowedModels: [gemini, 'deepseek:deepseek-test'] },
+          ],
+        }),
+        decideChat: async () => ({}),
+      } as unknown as ClqnClient,
+      leaseId: randomUUID(),
+      active: () => true,
+      generate: async (_name, _rules, prompt) => {
+        candidates = JSON.parse(prompt).workers;
+        return JSON.stringify({ action: 'reply', text: 'OK' });
+      },
+    },
+    null,
+  );
+  await Promise.all(tasks);
+  assert.deepEqual(candidates, [
+    { id: worker.id, name: worker.name, allowedModels: [gemini], supportedModels: [gemini, deepseek], busy: false },
+  ]);
+});
+
 test('two invalid router decisions prompt one clarification and release the next message', async () => {
   const clanId = randomUUID();
   const next = message(randomUUID(), 'Fix the broken links');

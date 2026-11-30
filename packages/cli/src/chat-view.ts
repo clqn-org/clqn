@@ -208,7 +208,7 @@ function compose(view: View, columns: number, paint: Paint) {
 
 function agentsText(agents: SettingsView['agents']) {
   if (!agents) return 'Checking…';
-  if (!agents.installed.length) return 'None installed · install Claude Code or Codex';
+  if (!agents.installed.length) return 'No Codex or Claude Code installed';
   return agents.installed
     .map((runtime) => `${runtimeNames[runtime]} ${agents.off.includes(runtime) ? 'off' : 'on'}`)
     .join(' · ');
@@ -219,12 +219,14 @@ export const backupHostingField = 9;
 export const deleteClanField = 10;
 export const plannerLimitField = 11;
 export const orchestratorModelField = 12;
+export const workerModelsField = 13;
 export const settingsFields = (
   hasInvite: boolean,
   hasBackup: boolean,
   hasDelete = false,
   hasPlanner = false,
   hasOrchestratorModel = false,
+  hasWorkerModels = false,
 ) => [
   0,
   1,
@@ -232,6 +234,7 @@ export const settingsFields = (
   3,
   4,
   5,
+  ...(hasWorkerModels ? [workerModelsField] : []),
   ...(hasOrchestratorModel ? [orchestratorModelField] : []),
   ...(hasInvite ? [6] : []),
   ...(hasPlanner ? [plannerLimitField] : []),
@@ -251,6 +254,7 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     settings.deleteText !== undefined,
     settings.plannerText !== undefined,
     runtime !== undefined,
+    settings.agents?.workerModels !== undefined,
   );
   const labels = [
     `Spawn approval   ${settings.value.approval === 'manual' ? 'Manual' : 'Automatic'}`,
@@ -274,7 +278,9 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
             ? `Enter a maximum for the clan. Auto allows up to ${defaultPlannerLimit}, depending on available memory.`
             : settings.field === orchestratorModelField
               ? 'A stronger reasoning model is recommended. Enter a model ID, or leave it blank for the default. Saving applies to new turns.'
-              : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
+              : settings.field === workerModelsField
+                ? 'Enter comma-separated source:model IDs, such as deepseek:deepseek-flash. Blank turns configured workers off.'
+                : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
   const hintLines = wrap(hint, columns).map((line) => paint(line, 'muted'));
   // In the smallest terminals, show the rows around the selected one when they do not all fit.
   const shownRows = Math.max(1, Math.min(fields.length, room - (notice ? 1 : 0)));
@@ -308,7 +314,9 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
               ? `Planners         ${plain(settings.plannerText ?? '') || 'Auto'}`
               : field === orchestratorModelField && runtime
                 ? `Host model       ${plain(settings.agents?.orchestratorModels[runtime] ?? '') || 'Default'} (${runtimeNames[runtime]})`
-                : labels[field]!;
+                : field === workerModelsField
+                  ? `Worker models    ${plain(settings.agents?.workerModels ?? '') || 'Off'}`
+                  : labels[field]!;
       const line = clip(`${field === settings.field ? '›' : ' '} ${label}`, columns);
       return field === settings.field ? paint(line, 'accent') : line;
     }),
@@ -362,14 +370,16 @@ export function chatFrame(view: View): ChatFrame {
     ? view.messages.flatMap((message) => messageLines(message, left, view.userId, paint, view.frame))
     : wrap('Send a task, question, or context to the orchestrator.', left).map((line) => paint(line, 'muted'));
   const runs = state?.runs ?? [];
-  // The task each sidebar row can stop, if any.
+  // The queued or running task this sidebar row can act on.
   const activityStops: (string | undefined)[] = [];
-  const canStop = (taskId: string, status: string) => status === 'running' && view.stoppable?.has(taskId) === true;
+  const canStop = (run: (typeof runs)[number]) =>
+    (run.status === 'running' || (run.status === 'queued' && run.canCancel)) &&
+    view.stoppable?.has(run.taskId) === true;
   const activity = right
     ? runs.flatMap((run) => {
         const [glyph, label, tone] = runStatuses[run.status];
         const repository = run.repository;
-        const stop = canStop(run.taskId, run.status);
+        const stop = canStop(run);
         const since = stop ? view.stoppable?.get(run.taskId) : undefined;
         const time = since === undefined ? '' : ` · ${elapsed((view.now ?? Date.now()) - since)}`;
         const detail = repository?.prNumber
@@ -379,7 +389,7 @@ export function chatFrame(view: View): ChatFrame {
         const labelWidth = Math.max(1, right - width(amount) - 1);
         activityStops.push(undefined, stop ? run.taskId : undefined);
         const info = stop
-          ? `${paint(pad(clip(`  ${detail}`, right - stopLabel.length - 1), right - stopLabel.length - 1), 'muted')} ${paint(stopLabel, view.stopping === run.taskId ? 'warning' : 'accent')}`
+          ? `${paint(pad(clip(`  ${detail}`, right - stopLabel.length - 1), right - stopLabel.length - 1), 'muted')} ${paint(run.status === 'queued' ? 'Cancel' : stopLabel, view.stopping === run.taskId ? 'warning' : 'accent')}`
           : paint(clip(`  ${detail}`, right), 'muted');
         return [
           `${paint(glyph, tone)}${pad(clip(` ${plain(run.title)}`, Math.max(1, labelWidth - 1)), labelWidth - 1)} ${paint(amount, 'muted')}`,
@@ -388,7 +398,7 @@ export function chatFrame(view: View): ChatFrame {
       })
     : [];
   const stops: StopTarget[] = [];
-  const stopping = runs.find((run) => run.taskId === view.stopping && canStop(run.taskId, run.status));
+  const stopping = runs.find((run) => run.taskId === view.stopping && canStop(run));
   const pending = state?.approvals[view.approval];
   const question = view.reply ?? state?.questions[0];
   const count = state?.approvals.length ?? 0;
@@ -400,7 +410,12 @@ export function chatFrame(view: View): ChatFrame {
   const attention = [
     stopping
       ? paint(
-          clip(`■ Stop ${plain(stopping.title)}? Its work stays for a follow-up · Y Stop  N Keep`, content),
+          clip(
+            stopping.status === 'queued'
+              ? `Cancel ${plain(stopping.title)}? You can ask to continue it later · Y Cancel  N Keep`
+              : `■ Stop ${plain(stopping.title)}? Its work stays for a follow-up · Y Stop  N Keep`,
+            content,
+          ),
           'warning',
         )
       : '',
@@ -477,7 +492,15 @@ export function chatFrame(view: View): ChatFrame {
     );
   } else lines.push('');
   const actions = [
-    stopping ? 'Y Stop  N Keep running' : view.stoppable?.size ? 'Ctrl+X Stop agent' : '',
+    stopping
+      ? stopping.status === 'queued'
+        ? 'Y Cancel  N Keep'
+        : 'Y Stop  N Keep running'
+      : runs.some((run) => run.status === 'queued' && canStop(run))
+        ? 'Ctrl+X Cancel or stop'
+        : view.stoppable?.size
+          ? 'Ctrl+X Stop agent'
+          : '',
     state?.forcePending !== undefined && !view.approvalFocused ? 'Ctrl+F Force send' : '',
     view.hasPullRequests ? 'Ctrl+L Pull requests' : '',
     'Ctrl+S Settings',

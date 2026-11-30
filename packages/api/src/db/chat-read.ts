@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  type Actor,
   type ChatMergeRequest,
   type ChatMessage,
   type ChatRun,
@@ -261,7 +262,8 @@ export async function chatMergeQueue(db: WorkspaceDb, clanId: string): Promise<C
   return rows.map(({ taskId, proposal, repository }) => ({ taskId, title: proposal!.title, repository: repository! }));
 }
 
-export async function chatActivity(db: WorkspaceDb, clanId: string, userId: string) {
+export async function chatActivity(db: WorkspaceDb, clanId: string, viewer: Actor) {
+  const userId = viewer.id;
   const [rows, approvals, [queue], [running], questions] = await Promise.all([
     db
       .select({
@@ -274,6 +276,8 @@ export async function chatActivity(db: WorkspaceDb, clanId: string, userId: stri
         taskId: tasks.id,
         taskStatus: tasks.status,
         repository: tasks.repository,
+        workerOwnerId: agents.ownerId,
+        messageStatus: chatMessages.status,
       })
       .from(chatMessages)
       .innerJoin(agents, eq(agents.id, chatMessages.workerId))
@@ -323,6 +327,14 @@ export async function chatActivity(db: WorkspaceDb, clanId: string, userId: stri
     taskId: row.taskId,
     workerId: row.workerId,
     status: runStatus(row),
+    ...(!viewer.agentId &&
+    row.workerOwnerId === userId &&
+    row.messageStatus === 'handled' &&
+    row.taskStatus === 'open' &&
+    row.assigned === row.workerId &&
+    row.repository?.state !== 'merged'
+      ? { canCancel: true }
+      : {}),
     tokens: row.tokens,
     ...(row.repository ? { repository: row.repository } : {}),
   }));

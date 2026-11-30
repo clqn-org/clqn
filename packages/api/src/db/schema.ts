@@ -66,10 +66,15 @@ export const agents = pgTable(
       .references(() => users.id),
     name: text('name').notNull(),
     role: text('role').$type<'worker' | 'orchestrator'>().notNull().default('worker'),
+    supportedModels: text('supported_models').array(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     check('agents_role_valid', sql`${table.role} IN ('worker', 'orchestrator')`),
+    check(
+      'agents_supported_models_workers',
+      sql`${table.supportedModels} IS NULL OR (${table.role} = 'worker' AND cardinality(${table.supportedModels}) <= 16)`,
+    ),
     uniqueIndex('agents_clan_alias_idx').on(table.clanId, table.alias),
     uniqueIndex('agents_one_orchestrator_per_owner')
       .on(table.clanId, table.ownerId)
