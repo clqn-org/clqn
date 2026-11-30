@@ -11,7 +11,34 @@ import {
   settingsLines,
   threaded,
   workerModelsField,
+  wrap,
 } from '../src/chat-view.js';
+import { cells, clip, pad, take, width } from '../src/text.js';
+
+test('supplementary CJK ideographs occupy two terminal columns', () => {
+  // CJK extensions in planes 2 and 3, including compatibility ideographs.
+  for (const point of [0x20000, 0x20bb7, 0x2a700, 0x2f800, 0x2fffd, 0x30000, 0x31350, 0x3fffd]) {
+    const char = String.fromCodePoint(point);
+    assert.equal(cells(char), 2, `U+${point.toString(16)}`);
+    assert.equal(width(char), 2);
+  }
+  for (const point of [0x1ffff, 0x2fffe, 0x2ffff, 0x3fffe, 0x3ffff]) {
+    assert.equal(cells(String.fromCodePoint(point)), 1, `U+${point.toString(16)}`);
+  }
+  assert.equal(width('A中😀e\u0301'), 6);
+  assert.equal(cells('\u0301'), 0);
+});
+
+test('supplementary CJK text is clipped, padded, and wrapped by terminal columns', () => {
+  assert.equal(width('A𠮷B'), 4);
+  assert.equal(take('𠮷𠮷', 3), '𠮷');
+  assert.equal(take('𠮷', 1), '');
+  assert.equal(clip('𠮷𠮷', 2), '…');
+  assert.equal(clip('𠮷𠮷', 3), '𠮷…');
+  assert.equal(pad('𠮷', 2), '𠮷');
+  assert.equal(pad('𠮷', 3), '𠮷 ');
+  assert.deepEqual(wrap('𠮷𠮷𠮷', 4), ['𠮷𠮷', '𠮷']);
+});
 
 const message: ChatMessage = {
   id: '00000000-0000-4000-8000-000000000001',
