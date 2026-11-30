@@ -100,7 +100,7 @@ test('PostgreSQL: models must be supported by the worker and allowed by its owne
   const [run] = (await state()).runs;
   assert.equal(run?.model, deepseek);
 
-  const claim = () => request(workerToken, `/tasks/${run!.taskId}/claim`, {});
+  const claim = () => request(workerToken, `/tasks/${run!.taskId}/claim`, { messageId: run!.messageId });
   assert.equal((await setModels(member.token, [grok])).status, 200);
   assert.equal(await errorCode(await claim(), 409), 'MODEL_NOT_SUPPORTED');
   assert.equal((await setModels(member.token, supportedModels)).status, 200);
@@ -127,11 +127,15 @@ test('PostgreSQL: models must be supported by the worker and allowed by its owne
   await setLegacyProposal(native);
   assert.equal((await approveLegacy()).status, 200);
   const legacyRun = (await state()).runs.find((run) => run.messageId === legacyMessage)!;
+  const claimLegacy = () => request(legacy.token, `/tasks/${legacyRun.taskId}/claim`, { messageId: legacyMessage });
   await setLegacyProposal(grok);
-  assert.equal(
-    await errorCode(await request(legacy.token, `/tasks/${legacyRun.taskId}/claim`, {}), 409),
-    'MODEL_NOT_SUPPORTED',
-  );
+  assert.equal(await errorCode(await claimLegacy(), 409), 'MODEL_NOT_SUPPORTED');
+  await setLegacyProposal(native);
+  assert.equal((await setAllowedModels(['another-native-model'])).status, 200);
+  assert.equal(await errorCode(await claimLegacy(), 409), 'MODEL_NOT_ALLOWED');
+  assert.equal((await state()).runs.find(({ messageId }) => messageId === legacyMessage)?.status, 'queued');
+  assert.equal((await setAllowedModels([native])).status, 200);
+  assert.equal((await claimLegacy()).status, 200);
 });
 
 test('PostgreSQL: the owner can cancel exactly one queued delegation and release its reservation', {
@@ -192,18 +196,27 @@ test('PostgreSQL: the owner can cancel exactly one queued delegation and release
     await sql`select count(*)::int as total from events where resource_id = ${taskId} and type = 'task.released'`;
   assert.equal(events?.total, 1);
 
+  const replacementModel = 'deepseek:deepseek-pro';
+  assert.equal(
+    (await request(member.token, `/agents/${agent.id}/models`, { supportedModels: [replacementModel] })).status,
+    200,
+  );
   const second = await queue(taskId);
   assert.equal(second.taskId, taskId);
+  assert.equal(second.model, replacementModel);
   assert.equal(second.canCancel, true);
   assert.equal((await cancel(member.token)).status, 409);
-  const claim = () => request(workerToken, `/tasks/${taskId}/claim`, {});
-  const racing = await Promise.all([claim(), cancel(member.token, second.messageId)]);
+  const claim = (expected?: string) => request(workerToken, `/tasks/${taskId}/claim`, { messageId: expected });
+  assert.equal(await errorCode(await claim(messageId), 409), 'CHAT_CONFLICT');
+  assert.equal(await errorCode(await claim(), 409), 'CHAT_CONFLICT');
+  assert.equal((await state()).runs[0]?.status, 'queued');
+  const racing = await Promise.all([claim(second.messageId), cancel(member.token, second.messageId)]);
   assert.deepEqual(racing.map(({ status }) => status).sort(), [200, 409]);
   if (racing[0]!.status === 200) {
     assert.equal((await state()).runs[0]?.status, 'running');
     assert.equal((await cancel(member.token, second.messageId)).status, 409);
   } else {
     assert.equal((await state()).runs[0]?.status, 'released');
-    assert.equal((await claim()).status, 409);
+    assert.equal((await claim(second.messageId)).status, 409);
   }
 });

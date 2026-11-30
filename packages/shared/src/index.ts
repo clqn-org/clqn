@@ -602,11 +602,11 @@ export class ClqnClient {
     const search = query.size ? `?${query}` : '';
     return this.request(`/v1/clans/${encodeURIComponent(clanId)}/tasks${search}`, tasksSchema);
   }
-  transitionTask(clanId: string, taskId: string, action: 'claim' | 'release' | 'complete') {
+  transitionTask(clanId: string, taskId: string, action: 'claim' | 'release' | 'complete', messageId?: string) {
     return this.request(
       `/v1/clans/${encodeURIComponent(clanId)}/tasks/${encodeURIComponent(taskId)}/${action}`,
       taskSchema,
-      {},
+      messageId === undefined ? {} : { messageId },
     );
   }
 

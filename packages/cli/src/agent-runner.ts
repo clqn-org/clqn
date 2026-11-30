@@ -230,6 +230,18 @@ async function prepare(
     }
   }
   const workerProblems: string[] = [];
+  let retryWorkerModels = false;
+  async function syncWorkerModels(agent: Listed, desired: string[]) {
+    if (JSON.stringify(agent.supportedModels) === JSON.stringify(desired)) return true;
+    try {
+      await api.setAgentModels(clanId, agent.id, desired);
+      return true;
+    } catch (error) {
+      retryWorkerModels = true;
+      workerProblems.push(`${agent.name} model sync will retry · ${message(error)}`);
+      return false;
+    }
+  }
   for (const provider of workerSources) {
     const modelsForSource = models.filter(({ source }) => source === provider).map(({ id }) => id);
     const own = local.filter((worker) => worker.provider === provider);
@@ -241,14 +253,20 @@ async function prepare(
         for (const { agent, ...worker } of own.filter(({ agent }) => agent.active !== false)) {
           // Withdraw new assignments while preserving the credential for follow-ups and saved publication.
           workers.set(agent.id, { ...worker, models: [] });
-          if (agent.supportedModels?.length) await api.setAgentModels(clanId, agent.id, []);
+          await syncWorkerModels(agent, []);
         }
         if (modelsForSource.length) workerProblems.push(`${label} off · ${unavailable}`);
         continue;
       }
       const existing = own.find(({ agent }) => agent.active !== false) ?? own[0];
-      if (existing && JSON.stringify(existing.agent.supportedModels) !== JSON.stringify(modelsForSource))
-        await api.setAgentModels(clanId, existing.agent.id, modelsForSource);
+      if (existing) {
+        if (existing.agent.active !== false)
+          workers.set(existing.agent.id, {
+            ...existing,
+            models: modelsForSource.filter((model) => existing.agent.supportedModels?.includes(model)),
+          });
+        if (!(await syncWorkerModels(existing.agent, modelsForSource))) continue;
+      }
       const base = name ? `${provider}-${name}` : provider;
       const alias = agents.some((agent) => agent.alias === base) ? `${base}-${randomBytes(3).toString('hex')}` : base;
       const worker = await connect(
@@ -276,7 +294,7 @@ async function prepare(
       api.registerAgent(clanId, 'Orchestrator', 'orchestrator', alias),
     );
   }
-  return { workers, orchestrator, hosting, backup, workerProblems };
+  return { workers, orchestrator, hosting, backup, workerProblems, retryWorkerModels };
 }
 
 interface TaskWorkspace {
@@ -766,7 +784,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         let finished = false;
         let pending: PendingPublication | undefined;
         try {
-          await api.transitionTask(clanId, run.taskId, 'claim');
+          await api.transitionTask(clanId, run.taskId, 'claim', run.messageId);
           claimed = true;
           if (retryingModelClaim && problem?.startsWith(`${run.title} · `)) problem = undefined;
           const task = await api.task(clanId, run.taskId);
@@ -883,8 +901,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       connections = undefined;
       preparedAt = -Infinity;
     }
-    if (!connections) {
-      if (preparing || now() - preparedAt < retryAfter) return;
+    if ((!connections || connections.retryWorkerModels) && !preparing && now() - preparedAt >= retryAfter) {
       preparing = true;
       preparedAt = now();
       const current = generation;
@@ -899,20 +916,22 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           if (stopped) return;
           // Choices changed while connecting: connect again with the new ones.
           if (current !== generation) return update(latest!);
+          if (!connections || problem?.startsWith('Worker refresh will retry')) problem = undefined;
+          preparedAt = now();
           connections = prepared;
           if (lease && !prepared.orchestrator) stopHosting();
-          problem = undefined;
           update(latest!);
         },
         (error: unknown) => {
           preparing = false;
           if (stopped) return;
           if (current !== generation) return update(latest!);
-          problem = `Agents off · ${message(error)}`;
+          preparedAt = now();
+          problem = `${connections ? 'Worker refresh will retry' : 'Agents off'} · ${message(error)}`;
         },
       );
-      return;
     }
+    if (!connections) return;
     if (connections.orchestrator) {
       const grant = followLease(connections.orchestrator);
       if (grant) orchestrate(state, grant);
@@ -927,13 +946,11 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         now() >= (publicationRetry.get(run.taskId) ?? -Infinity)
       )
         publish(run, connection);
-      const modelEnabled =
-        !connection.provider ||
-        (run.model &&
-          connection.models?.includes(run.model) &&
-          (!state.settings.allowedModels || state.settings.allowedModels.includes(run.model)));
+      const modelAllowed = !state.settings.allowedModels || state.settings.allowedModels.includes(run.model ?? '');
+      const modelEnabled = !connection.provider || (run.model && connection.models?.includes(run.model));
       if (
         run.status === 'queued' &&
+        modelAllowed &&
         modelEnabled &&
         workers.size < limit &&
         !attempted.has(run.messageId) &&

@@ -204,9 +204,16 @@ export function createMcpServer(client: ClqnClient, defaultClanId?: string) {
     tool(
       `clqn_${action}_task`,
       `${action} a task as the authenticated actor. Ownership is enforced by the API.`,
-      { ...clanInput, taskId: resourceReferenceSchema },
+      {
+        ...clanInput,
+        taskId: resourceReferenceSchema,
+        ...(action === 'claim'
+          ? { messageId: z.uuid().optional().describe('Approval message ID for a task delegated in chat') }
+          : {}),
+      },
       false,
-      async (input) => client.transitionTask(await clan(input), input.taskId as string, action),
+      async (input) =>
+        client.transitionTask(await clan(input), input.taskId as string, action, input.messageId as string | undefined),
     );
   }
   tool(

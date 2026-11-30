@@ -16,7 +16,7 @@ import { and, eq, isNull, or, type SQL, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
-import { isChatTask, ownerSettings, requireChatClaimModel } from '../db/chat-actions.js';
+import { isChatTask, ownerSettings, requireChatClaim } from '../db/chat-actions.js';
 import { agents, linkedRepositories, memberships } from '../db/schema.js';
 import { recordTaskIntegration, tasks } from '../db/tasks.js';
 import { appendEvent, requireClan, requirePersonal, type WorkspaceDb } from '../lib/access.js';
@@ -466,16 +466,22 @@ export function createTaskRoutes(db: WorkspaceDb) {
       const clanId = c.req.param('clanId')!;
       const membership = await requireClan(db, actor, clanId);
       const filter = resourceFilter(tasks, clanId, c.req.param('taskId'));
+      const claim = action === 'claim';
       const body = z
-        .object({})
+        .object({ messageId: (claim ? z.uuid() : z.never()).optional() })
         .strict()
         .safeParse(await c.req.json().catch(() => null));
-      if (!body.success) throw new ApiError(400, 'INVALID_REQUEST', 'Expected an empty JSON object');
+      if (!body.success)
+        throw new ApiError(
+          400,
+          'INVALID_REQUEST',
+          claim ? 'Expected an optional approval message UUID' : 'Expected an empty JSON object',
+        );
       const task = await db.transaction(async (tx) => {
         // Approval locks the membership and agent before the task. Use the same order for claims.
         let supportedModels: string[] | null | undefined;
         let allowedModels: string[] | null | undefined;
-        if (action === 'claim' && actor.agentId) {
+        if (claim && actor.agentId) {
           await requireClan(tx, actor, clanId, 'share');
           const [worker] = await tx
             .select({ supportedModels: agents.supportedModels })
@@ -483,16 +489,17 @@ export function createTaskRoutes(db: WorkspaceDb) {
             .where(and(eq(agents.clanId, clanId), eq(agents.id, actor.agentId)))
             .for('share');
           supportedModels = worker?.supportedModels;
-          if (supportedModels) allowedModels = (await ownerSettings(tx, clanId, actor.id))?.allowedModels;
+          allowedModels = (await ownerSettings(tx, clanId, actor.id))?.allowedModels;
         }
         const [row] = await tx.select().from(tasks).where(filter).for('update');
         if (!row) throw missingTask();
         const leaderReset = action === 'release' && !actor.agentId && membership.role === 'leader';
-        if (row.status !== (action === 'claim' ? 'open' : 'claimed')) throw conflict();
-        if (action === 'claim') {
+        if (row.status !== (claim ? 'open' : 'claimed')) throw conflict();
+        if (claim) {
           if (row.assignedAgentId && row.assignedAgentId !== actor.agentId) throw conflict();
           if (!row.assignedAgentId && (await isChatTask(tx, row.id))) throw conflict();
-          if (row.assignedAgentId) await requireChatClaimModel(tx, row.id, supportedModels, allowedModels);
+          if (row.assignedAgentId || body.data.messageId)
+            await requireChatClaim(tx, row.id, body.data.messageId, supportedModels, allowedModels);
         } else if (!leaderReset && !ownTask(row, actor)) throw conflict();
         if (action === 'release' && row.repository?.state === 'merged')
           throw new ApiError(409, 'TASK_CONFLICT', 'Merged tasks must be completed by their owner, not released');
@@ -502,23 +509,22 @@ export function createTaskRoutes(db: WorkspaceDb) {
             'TASK_CONFLICT',
             'The pull request must be merged first; for linked repositories, GitHub must confirm the merge',
           );
-        const update =
-          action === 'claim'
+        const update = claim
+          ? {
+              status: 'claimed' as const,
+              ownerId: actor.id,
+              ownerAgentId: actor.agentId ?? null,
+              updatedAt: sql`now()`,
+            }
+          : action === 'release'
             ? {
-                status: 'claimed' as const,
-                ownerId: actor.id,
-                ownerAgentId: actor.agentId ?? null,
+                status: 'open' as const,
+                ownerId: null,
+                ownerAgentId: null,
+                assignedAgentId: null,
                 updatedAt: sql`now()`,
               }
-            : action === 'release'
-              ? {
-                  status: 'open' as const,
-                  ownerId: null,
-                  ownerAgentId: null,
-                  assignedAgentId: null,
-                  updatedAt: sql`now()`,
-                }
-              : { status: 'completed' as const, updatedAt: sql`now()` };
+            : { status: 'completed' as const, updatedAt: sql`now()` };
         const [updated] = await tx.update(tasks).set(update).where(eq(tasks.id, row.id)).returning();
         const type = { claim: 'task.claimed', release: 'task.released', complete: 'task.completed' }[action];
         await appendEvent(tx, { clanId, actorId: actor.id, agentId: actor.agentId ?? null, type, resourceId: row.id });

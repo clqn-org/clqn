@@ -499,16 +499,24 @@ export async function reportChat(db: WorkspaceDb, actor: Actor, clanId: string, 
   return chatAcknowledged;
 }
 
-export async function requireChatClaimModel(
+export async function requireChatClaim(
   db: WorkspaceDb,
   taskId: string,
+  messageId: string | undefined,
   supportedModels: string[] | null | undefined,
   allowedModels: string[] | null | undefined,
 ) {
   const [row] = await db
-    .select({ proposal: chatMessages.proposal })
+    .select({ id: chatMessages.id, proposal: chatMessages.proposal })
     .from(chatMessages)
     .where(eq(chatMessages.taskId, taskId));
+  if (row?.id !== messageId) {
+    throw conflict(
+      messageId
+        ? 'This delegation is no longer the current approval'
+        : 'Claim a chat task with its approval message ID',
+    );
+  }
   if (!row) return;
   const model = row.proposal?.model ?? null;
   if (!supportsWorkerModel(supportedModels, model))

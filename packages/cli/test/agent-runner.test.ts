@@ -1179,6 +1179,8 @@ test('configured direct and gateway workers advertise their own models and start
   const transitions: string[] = [];
   const reports: ChatUsage[] = [];
   const canceled: [string, string][] = [];
+  const claims: (string | undefined)[] = [];
+  let deepSeekWithdrawals = 0;
   let missingCapability = true;
   const api = {
     whoami: async () => ({ id: userId, email: 'member@example.com' }),
@@ -1191,6 +1193,8 @@ test('configured direct and gateway workers advertise their own models and start
     },
     setAgentModels: async (_clan: string, workerId: string, supportedModels: string[]) => {
       const worker = registered.get(workerId)!;
+      if (!supportedModels.length && worker.name.startsWith('DeepSeek') && ++deepSeekWithdrawals === 1)
+        throw new Error('Temporary withdrawal failure');
       registered.set(workerId, { ...worker, supportedModels });
     },
     cancelQueuedChatRun: async (_clan: string, taskId: string, messageId: string) => {
@@ -1198,8 +1202,9 @@ test('configured direct and gateway workers advertise their own models and start
     },
   } as unknown as ClqnClient;
   const workerApi = {
-    transitionTask: async (_clan: string, _task: string, action: string) => {
+    transitionTask: async (_clan: string, _task: string, action: string, messageId?: string) => {
       transitions.push(action);
+      if (action === 'claim') claims.push(messageId);
       if (missingCapability) throw new ApiError(409, 'MODEL_NOT_SUPPORTED', 'Model temporarily unavailable');
     },
     task: async () => ({ description: 'Run the approved task' }),
@@ -1254,6 +1259,7 @@ test('configured direct and gateway workers advertise their own models and start
   await until(() => f.spawned.length === 1);
   const worker = f.spawned[0]!;
   assert.deepEqual(transitions, ['claim', 'claim']);
+  assert.deepEqual(claims, [run.messageId, run.messageId]);
   assert.doesNotMatch(runner.status() ?? '', /Model temporarily unavailable/);
   assert.equal(worker.args[worker.args.indexOf('-m') + 1], models[1]?.model);
   assert.ok(worker.args.includes(`shell_environment_policy.exclude=["${keys[1]}"]`));
@@ -1267,7 +1273,9 @@ test('configured direct and gateway workers advertise their own models and start
     undefined,
   );
   await runner.setWorkerModels(userId, []);
-  await until(() => [...registered.values()].every(({ supportedModels }) => supportedModels.length === 0));
+  await until(() => Boolean(runner.status()?.includes('Temporary withdrawal failure')));
+  assert.equal(deepSeekWithdrawals, 1);
+  assert.deepEqual(registered.get(id)?.supportedModels, [run.model]);
   assert.ok([...registered.values()].every(({ active }) => active));
   assert.equal(worker.child.killed, false);
   worker.child.finish(0, '{"type":"turn.completed","usage":{"input_tokens":25,"output_tokens":5}}');
@@ -1280,6 +1288,15 @@ test('configured direct and gateway workers advertise their own models and start
   assert.equal(runner.stoppable().has(nextRun.taskId), true);
   assert.match(await runner.stopRun(nextRun.taskId, nextRun.messageId, true), /canceled/);
   assert.deepEqual(canceled, [[nextRun.taskId, nextRun.messageId]]);
+  f.advance(59_999);
+  runner.update(chatState({ runs: [nextRun] }));
+  assert.equal(deepSeekWithdrawals, 1);
+  assert.deepEqual(transitions, ['claim', 'claim', 'complete']);
+  f.advance(1);
+  runner.update(chatState());
+  await until(() => [...registered.values()].every(({ supportedModels }) => supportedModels.length === 0));
+  assert.equal(deepSeekWithdrawals, 2);
+  assert.ok([...registered.values()].every(({ active }) => active));
 });
 
 test('workers run commands as the member allows: off, sandboxed by default, or unrestricted', async (t) => {

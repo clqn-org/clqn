@@ -58,7 +58,7 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   const first = await approved('Build the feature');
   const taskId = (await run(first))!.taskId;
   const task = `/tasks/${taskId}`;
-  assert.equal((await request(worker.token, `${task}/claim`, {})).status, 200);
+  assert.equal((await request(worker.token, `${task}/claim`, { messageId: first })).status, 200);
   assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 30 })).status, 200);
 
   // Continuing needs the task to be stopped or in review, and its own worker.
@@ -87,8 +87,8 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
     'Do: Finish the feature',
   );
   assert.equal((await delegate('Queued already', { taskId })).response.status, 409);
-  assert.equal((await request(other.token, `${task}/claim`, {})).status, 409);
-  assert.equal((await request(worker.token, `${task}/claim`, {})).status, 200);
+  assert.equal((await request(other.token, `${task}/claim`, { messageId: retry })).status, 409);
+  assert.equal((await request(worker.token, `${task}/claim`, { messageId: retry })).status, 200);
   assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 20 })).status, 409);
   assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 50 })).status, 200);
 
@@ -116,7 +116,7 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   assert.deepEqual((await state(leader.token)).mergeQueue, []);
   assert.deepEqual((await state()).usage, { tokens: 50, reserved: 12, agents: 1 });
   assert.equal((await run(followUp))?.status, 'queued');
-  assert.equal((await request(worker.token, `${task}/claim`, {})).status, 200);
+  assert.equal((await request(worker.token, `${task}/claim`, { messageId: followUp })).status, 200);
   assert.equal((await state()).running, 1);
 
   // GitHub confirming a merge of the old head does not complete the run that is still working.
@@ -153,8 +153,9 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
 
   // A task released after binding but before its first push counts against limits when continued.
   assert.equal((await request(member.token, '/chat/join', { ...defaultChatSettings, agentLimit: 1 })).status, 200);
-  const unpushed = (await run(await approved('Second feature')))!.taskId;
-  assert.equal((await request(worker.token, `/tasks/${unpushed}/claim`, {})).status, 200);
+  const second = await approved('Second feature');
+  const unpushed = (await run(second))!.taskId;
+  assert.equal((await request(worker.token, `/tasks/${unpushed}/claim`, { messageId: second })).status, 200);
   const unpushedBranch = { ...repository, branch: `clqn/task-${unpushed}` };
   assert.equal((await request(worker.token, `/tasks/${unpushed}/chat-repository`, unpushedBranch)).status, 200);
   assert.equal((await request(worker.token, `/tasks/${unpushed}/release`, {})).status, 200);
