@@ -24,6 +24,8 @@ interface WorkerSessionOptions {
   model?: string | null | undefined;
   provider?: WorkerSource | undefined;
   pollInterval?: number | undefined;
+  // Called as usage grows. Returning true stops the worker at the member's token limit.
+  overLimit?: ((tokens: number) => boolean) | undefined;
 }
 
 const pollInterval = 1000;
@@ -54,6 +56,8 @@ function claudeSession(write: Write, idle: () => void, fail: Failure): RuntimeSe
   const pending = new Set<string>();
   const output: Output = { tokens: 0 };
   let turnTokens = 0;
+  // Each API call's usage, by message ID, so a stopped turn still counts what it spent before its result.
+  const calls = new Map<string, number>();
   function send(text: string, id: string) {
     pending.add(id);
     write({
@@ -74,6 +78,16 @@ function claudeSession(write: Write, idle: () => void, fail: Failure): RuntimeSe
       return true;
     },
     event(event, raw) {
+      const message = object(event.message);
+      if (event.type === 'assistant' && typeof message.id === 'string') {
+        // Claude Code repeats a call's usage on each of its content blocks, so keep one value per call.
+        const usage = object(message.usage);
+        const tokens =
+          count(usage.input_tokens) + count(usage.cache_creation_input_tokens) + count(usage.output_tokens);
+        calls.set(message.id, Math.max(calls.get(message.id) ?? 0, tokens));
+        const streamed = [...calls.values()].reduce((sum, value) => sum + value, 0);
+        output.tokens = Math.min(Math.max(output.tokens, streamed), Number.MAX_SAFE_INTEGER);
+      }
       if (event.type !== 'result') return true;
       const result = agentOutput('claude', raw);
       turnTokens += result.tokens;
@@ -274,6 +288,7 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
   let error: string | undefined;
   let ending = false;
   let finished = false;
+  let checkedTokens = 0;
 
   const write: Write = (value) => {
     if (!ending && !finished && !error) child.stdin?.write(`${JSON.stringify(value)}\n`);
@@ -344,6 +359,10 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
         return;
       }
       if (session.event(event, line)) log.write(`${line}\n`);
+      if (session.output.tokens > checkedTokens) {
+        checkedTokens = session.output.tokens;
+        if (options.overLimit?.(checkedTokens)) fail('Stopped at your token limit');
+      }
     });
     child.stderr?.on('data', (chunk: Buffer) => log.write(chunk));
     child.stdin?.on('error', () => fail('The worker session stopped accepting input'));

@@ -98,6 +98,65 @@ test('Claude receives updates during its turn and processes a final update befor
   assert.deepEqual(await result, { ok: true, output: { tokens: 17, text: 'Updated final result' } });
 });
 
+test('a Claude worker stopped mid-turn still reports the usage it streamed', async () => {
+  const worker = new Worker();
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    updates: async (after) => ({ messages: [], next: after }),
+  });
+  await worker.received(0);
+  // Claude Code repeats a call's usage on each content block; a second call adds to it.
+  const call = (id: string, output: number) =>
+    worker.event({
+      type: 'assistant',
+      message: {
+        id,
+        usage: {
+          input_tokens: 100,
+          cache_creation_input_tokens: 20,
+          cache_read_input_tokens: 900,
+          output_tokens: output,
+        },
+      },
+    });
+  call('msg_1', 5);
+  call('msg_1', 30);
+  call('msg_2', 10);
+  await setTimeout(10);
+  worker.kill();
+  const { ok, output } = await result;
+  assert.equal(ok, false);
+  assert.equal(output.tokens, 150 + 130);
+});
+
+test('a worker that passes the token limit is stopped', async () => {
+  const worker = new Worker();
+  const seen: number[] = [];
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    updates: async (after) => ({ messages: [], next: after }),
+    overLimit(tokens) {
+      seen.push(tokens);
+      return tokens > 200;
+    },
+  });
+  await worker.received(0);
+  worker.event({ type: 'assistant', message: { id: 'msg_1', usage: { input_tokens: 100, output_tokens: 50 } } });
+  worker.event({ type: 'assistant', message: { id: 'msg_2', usage: { input_tokens: 100, output_tokens: 50 } } });
+  const { ok, output } = await result;
+  assert.equal(ok, false);
+  assert.deepEqual(seen, [150, 300]);
+  assert.deepEqual(output, { tokens: 300, error: 'Stopped at your token limit' });
+});
+
 test('Codex steers the active turn and retries a late follow-up in the same thread', async () => {
   const worker = new Worker();
   const update = { id: randomUUID(), sequence: 1, text: 'Cover a second test case' };
