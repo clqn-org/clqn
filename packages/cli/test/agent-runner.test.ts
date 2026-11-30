@@ -768,7 +768,13 @@ test('a worker that spends past the member’s token limit is stopped and its us
   t.after(() => runner.stop());
   runner.update(
     chatState({
-      settings: { approval: 'automatic', tokenLimit: 1000, agentLimit: null, allowedModels: null, commands: 'sandboxed' },
+      settings: {
+        approval: 'automatic',
+        tokenLimit: 1000,
+        agentLimit: null,
+        allowedModels: null,
+        commands: 'sandboxed',
+      },
       usage: { tokens: 800, reserved: 1, agents: 1 },
       orchestration: { activeHost: 'leader@example.com', backup: false, eligible: false },
       work: { pending: null, ready: [] },
