@@ -62,7 +62,7 @@ export async function readConfig(apiUrl: string): Promise<Config> {
   }
 }
 
-export async function writePrivateFile(path: string, contents: string): Promise<void> {
+async function writePrivateFile(path: string, contents: string): Promise<void> {
   const directory = dirname(path);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);

@@ -166,6 +166,8 @@ test('planning offers the models supported by the worker and allowed by its owne
           agents: [
             { ...worker, supportedModels: [gemini, deepseek], allowedModels: [gemini] },
             { ...other, supportedModels: [deepseek], allowedModels: [gemini] },
+            { ...other, id: randomUUID(), supportedModels: [], allowedModels: [gemini] },
+            { ...other, id: randomUUID(), allowedModels: [gemini, 'deepseek:deepseek-test'] },
           ],
         }),
         decideChat: async () => ({}),

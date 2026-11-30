@@ -1,7 +1,7 @@
 import { type ChatMessage, type ChatSettings, type ChatState, defaultPlannerLimit } from '@clqn/shared';
 
 import type { AgentChoices } from './agent-runner.js';
-import { type HostRuntime, runtimeNames } from './agent-session.js';
+import { type Runtime, runtimeNames } from './agent-session.js';
 import { markdownLines } from './markdown.js';
 import { terminalSizeNotice } from './terminal.js';
 import { cells, characters, clip, type Paint, pad, painter, plain, take, width } from './text.js';
@@ -89,7 +89,7 @@ interface SettingsView {
   plannerText?: string | undefined;
   // Agent CLIs on this machine; undefined until they are found.
   agents?: AgentChoices | undefined;
-  orchestratorRuntime?: HostRuntime | undefined;
+  orchestratorRuntime?: Runtime | undefined;
   // The email being typed in the leader-only Invite row; undefined hides the row.
   inviteText?: string | undefined;
   // The clan name being typed in the leader-only Delete clan row; undefined hides the row.
@@ -370,14 +370,16 @@ export function chatFrame(view: View): ChatFrame {
     ? view.messages.flatMap((message) => messageLines(message, left, view.userId, paint, view.frame))
     : wrap('Send a task, question, or context to the orchestrator.', left).map((line) => paint(line, 'muted'));
   const runs = state?.runs ?? [];
-  // The task each sidebar row can stop, if any.
+  // The queued or running task this sidebar row can act on.
   const activityStops: (string | undefined)[] = [];
-  const canStop = (taskId: string, status: string) => status === 'running' && view.stoppable?.has(taskId) === true;
+  const canStop = (run: (typeof runs)[number]) =>
+    (run.status === 'running' || (run.status === 'queued' && run.canCancel)) &&
+    view.stoppable?.has(run.taskId) === true;
   const activity = right
     ? runs.flatMap((run) => {
         const [glyph, label, tone] = runStatuses[run.status];
         const repository = run.repository;
-        const stop = canStop(run.taskId, run.status);
+        const stop = canStop(run);
         const since = stop ? view.stoppable?.get(run.taskId) : undefined;
         const time = since === undefined ? '' : ` · ${elapsed((view.now ?? Date.now()) - since)}`;
         const detail = repository?.prNumber
@@ -387,7 +389,7 @@ export function chatFrame(view: View): ChatFrame {
         const labelWidth = Math.max(1, right - width(amount) - 1);
         activityStops.push(undefined, stop ? run.taskId : undefined);
         const info = stop
-          ? `${paint(pad(clip(`  ${detail}`, right - stopLabel.length - 1), right - stopLabel.length - 1), 'muted')} ${paint(stopLabel, view.stopping === run.taskId ? 'warning' : 'accent')}`
+          ? `${paint(pad(clip(`  ${detail}`, right - stopLabel.length - 1), right - stopLabel.length - 1), 'muted')} ${paint(run.status === 'queued' ? 'Cancel' : stopLabel, view.stopping === run.taskId ? 'warning' : 'accent')}`
           : paint(clip(`  ${detail}`, right), 'muted');
         return [
           `${paint(glyph, tone)}${pad(clip(` ${plain(run.title)}`, Math.max(1, labelWidth - 1)), labelWidth - 1)} ${paint(amount, 'muted')}`,
@@ -396,7 +398,7 @@ export function chatFrame(view: View): ChatFrame {
       })
     : [];
   const stops: StopTarget[] = [];
-  const stopping = runs.find((run) => run.taskId === view.stopping && canStop(run.taskId, run.status));
+  const stopping = runs.find((run) => run.taskId === view.stopping && canStop(run));
   const pending = state?.approvals[view.approval];
   const question = view.reply ?? state?.questions[0];
   const count = state?.approvals.length ?? 0;
@@ -408,7 +410,12 @@ export function chatFrame(view: View): ChatFrame {
   const attention = [
     stopping
       ? paint(
-          clip(`■ Stop ${plain(stopping.title)}? Its work stays for a follow-up · Y Stop  N Keep`, content),
+          clip(
+            stopping.status === 'queued'
+              ? `Cancel ${plain(stopping.title)}? You can ask to continue it later · Y Cancel  N Keep`
+              : `■ Stop ${plain(stopping.title)}? Its work stays for a follow-up · Y Stop  N Keep`,
+            content,
+          ),
           'warning',
         )
       : '',
@@ -485,7 +492,15 @@ export function chatFrame(view: View): ChatFrame {
     );
   } else lines.push('');
   const actions = [
-    stopping ? 'Y Stop  N Keep running' : view.stoppable?.size ? 'Ctrl+X Stop agent' : '',
+    stopping
+      ? stopping.status === 'queued'
+        ? 'Y Cancel  N Keep'
+        : 'Y Stop  N Keep running'
+      : runs.some((run) => run.status === 'queued' && canStop(run))
+        ? 'Ctrl+X Cancel or stop'
+        : view.stoppable?.size
+          ? 'Ctrl+X Stop agent'
+          : '',
     state?.forcePending !== undefined && !view.approvalFocused ? 'Ctrl+F Force send' : '',
     view.hasPullRequests ? 'Ctrl+L Pull requests' : '',
     'Ctrl+S Settings',

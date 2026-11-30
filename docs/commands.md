@@ -21,7 +21,6 @@ Most of the time you only need `clqn`: it signs you in, lets you pick or create 
 | `clqn repo unlink [owner/repo]` | Unlink a repository and remove its webhook (leader only) |
 | `clqn agent list` | List agent connections |
 | `clqn agent add <name>` | Register an agent for a [custom MCP client](authentication.md#custom-mcp-clients) |
-| `clqn agent login antigravity` | Connect your Google account to the local clqn worker profile |
 | `clqn agent revoke <agent>` | Revoke an agent's credential, by ID or alias (its owner or the leader) |
 | `clqn agent token <agent>` | Replace an agent's credential (its owner) |
 | `clqn health` | Check that the server is up |

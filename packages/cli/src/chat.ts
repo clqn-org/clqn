@@ -6,6 +6,7 @@ import {
   type ChatMessage,
   type ChatMetrics,
   type ChatMetricsWindow,
+  type ChatRun,
   type ChatSettings,
   type ChatState,
   type ClqnClient,
@@ -94,9 +95,9 @@ export interface ChatAgents {
   setWorkerModels(userId: string, models: WorkerModel[]): Promise<void>;
   backupHosting(): boolean | undefined;
   setBackupHosting(enabled: boolean): Promise<void>;
-  // Running tasks this member can stop, with when this machine started each.
+  // Queued tasks this member can cancel, and local running tasks they can stop.
   stoppable?(): Map<string, number | undefined>;
-  stopRun?(taskId: string): Promise<string>;
+  stopRun?(taskId: string, messageId?: string, cancelQueued?: boolean): Promise<string>;
 }
 
 // Step through every on/off combination of the installed agents, all on first.
@@ -157,7 +158,7 @@ export async function runChat(
   let metrics: { window: ChatMetricsWindow; data?: ChatMetrics; at: number } | undefined;
   let reviews: { selected?: string } | undefined;
   // The running task whose stop waits for y/n, and where the sidebar's Stop labels were last drawn.
-  let stopping: string | undefined;
+  let stopping: ChatRun | undefined;
   let stopTargets: StopTarget[] = [];
   const outbox: SendChat[] = [];
   const controller = new AbortController();
@@ -176,24 +177,24 @@ export async function runChat(
         (stop) => stop.row === row - 1 && column - 1 >= stop.column && column - 1 < stop.column + stop.width,
       );
       if (!target) return;
-      stopping = target.taskId;
+      stopping = stoppableTasks().find(({ taskId }) => taskId === target.taskId);
       approvalFocused = false;
       draw();
     },
   );
 
-  // This member's running tasks that can be stopped, in sidebar order.
+  // This member's actionable tasks, in sidebar order.
   function stoppableTasks() {
     const stoppable = agents?.stoppable?.();
-    return (state?.runs ?? [])
-      .filter((run) => run.status === 'running' && stoppable?.has(run.taskId))
-      .map(({ taskId }) => taskId);
+    return (state?.runs ?? []).filter(
+      (run) => (run.status === 'running' || (run.status === 'queued' && run.canCancel)) && stoppable?.has(run.taskId),
+    );
   }
 
-  async function halt(taskId: string) {
+  async function halt({ taskId, messageId, status }: ChatRun) {
     if (!agents?.stopRun) return;
     try {
-      notice = await agents.stopRun(taskId);
+      notice = await agents.stopRun(taskId, messageId, status === 'queued');
     } catch (error) {
       notice = help(error);
     } finally {
@@ -232,7 +233,11 @@ export async function runChat(
     const host = orchestration ? (orchestration.activeHost ?? undefined) : session?.host;
     const pullRequests = chatPullRequests(state);
     const stoppable = agents?.stoppable?.();
-    if (stopping && !stoppableTasks().includes(stopping)) stopping = undefined;
+    if (
+      stopping &&
+      !stoppableTasks().some(({ messageId, status }) => messageId === stopping?.messageId && status === stopping.status)
+    )
+      stopping = undefined;
     const background = [
       agents?.status(),
       orchestration && !host && state?.queued ? 'Orchestrator offline · messages saved' : undefined,
@@ -275,7 +280,7 @@ export async function runChat(
       hasPullRequests: pullRequests.length > 0,
       reply,
       stoppable,
-      stopping,
+      stopping: stopping?.taskId,
       now: Date.now(),
       notice:
         notice ??
@@ -725,10 +730,10 @@ export async function runChat(
       approvalFocused = false;
     } else if (key.ctrl && key.name === 'x') {
       const tasks = stoppableTasks();
-      if (!tasks.length) notice = 'None of your agents are running';
+      if (!tasks.length) notice = 'None of your tasks are queued or running';
       else {
-        // Each press moves to the next running agent.
-        stopping = tasks[(tasks.indexOf(stopping ?? '') + 1) % tasks.length];
+        const index = tasks.findIndex(({ messageId }) => messageId === stopping?.messageId);
+        stopping = tasks[(index + 1) % tasks.length];
         approvalFocused = false;
       }
     } else if (stopping) {

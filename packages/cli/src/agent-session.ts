@@ -8,15 +8,12 @@ import { parseWorkerModels, type WorkerModel, type WorkerSource } from './worker
 import { applyWorkerProvider, stripWorkerProviderKeys } from './worker-providers.js';
 
 export const runtimes = ['codex', 'claude'] as const;
-export type HostRuntime = (typeof runtimes)[number];
-const workerRuntimes = [...runtimes, 'agy'] as const;
-export type Runtime = (typeof workerRuntimes)[number];
+export type Runtime = (typeof runtimes)[number];
 
-export const runtimeNames: Record<Runtime, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
+export const runtimeNames: Record<Runtime, string> = { claude: 'Claude Code', codex: 'Codex' };
 
 export function orchestratorRuntime(installed: Runtime[], off: Runtime[], backup: boolean) {
-  const hosts = installed.filter((runtime): runtime is HostRuntime => runtime !== 'agy');
-  return hosts.find((runtime) => !off.includes(runtime)) ?? (backup ? undefined : hosts[0]);
+  return installed.find((runtime) => !off.includes(runtime)) ?? (backup ? undefined : installed[0]);
 }
 
 // On Windows, spawning `claude` without a shell also runs claude.com or claude.exe, and the native Claude Code
@@ -45,8 +42,8 @@ export async function installedRuntimes(
   path = process.env.PATH ?? '',
   platform = process.platform,
 ): Promise<Runtime[]> {
-  const found = await Promise.all(workerRuntimes.map((runtime) => installed(runtime, path, platform)));
-  return workerRuntimes.filter((_, index) => found[index]);
+  const found = await Promise.all(runtimes.map((runtime) => installed(runtime, path, platform)));
+  return runtimes.filter((_, index) => found[index]);
 }
 
 // Agents the member turned off on this machine. Saving what is off keeps newly installed agents on.
@@ -147,7 +144,7 @@ export async function readAgentProfile(path: string): Promise<AgentProfile | und
       clanId: agentSchema.shape.clanId.parse(value.clanId),
       server: new URL(value.server).origin,
       token: agentRegistrationSchema.shape.token.parse(value.token),
-      runtime: workerRuntimes.find((runtime) => runtime === value.runtime),
+      runtime: runtimes.find((runtime) => runtime === value.runtime),
     };
     new ClqnClient(profile.server, profile.token);
     return profile;
@@ -165,7 +162,6 @@ export interface AgentCommand {
   command: Runtime;
   args: string[];
   env: NodeJS.ProcessEnv;
-  mcp?: McpCommand | undefined;
 }
 
 const workerSandbox = {
@@ -193,7 +189,6 @@ interface AgentCommandOptions {
   // Rules added to the system (Claude Code) or developer (Codex) instructions, so they hold for every turn.
   instructions?: string | undefined;
   provider?: WorkerSource | undefined;
-  antigravity?: Pick<AgentCommand, 'args' | 'env'> | undefined;
 }
 
 interface McpCommand {
@@ -317,16 +312,12 @@ export function agentCommand(runtime: Runtime, profilePath: string, options: Age
         }
       : undefined;
   let runtimeArgs: string[];
-  if (runtime === 'agy') {
-    if (!live || options.provider !== 'antigravity' || !options.model || !options.antigravity)
-      throw new Error('Antigravity requires a worker session with an approved model');
-    runtimeArgs = options.antigravity.args;
-  } else if (runtime === 'claude') runtimeArgs = claudeArgs(options, commands, live, npmCache, mcp);
+  if (runtime === 'claude') runtimeArgs = claudeArgs(options, commands, live, npmCache, mcp);
   else if (live) runtimeArgs = codexLiveArgs(commands, mcp);
   else runtimeArgs = codexExecArgs(options, commands, mcp);
 
-  const env = runtime === 'agy' ? { ...options.antigravity!.env } : { ...process.env };
-  if (options.provider && options.provider !== 'antigravity') {
+  const env = { ...process.env };
+  if (options.provider) {
     if (runtime !== 'codex' || options.role !== 'worker' || !options.model)
       throw new Error('This provider requires a Codex worker with an approved model');
     applyWorkerProvider(options.provider, runtimeArgs, env, live);
@@ -339,7 +330,7 @@ export function agentCommand(runtime: Runtime, profilePath: string, options: Age
   }
   delete env.CLQN_TOKEN;
   delete env.CLQN_CLAN_ID;
-  return { command: runtime, args: runtimeArgs, env, ...(runtime === 'agy' ? { mcp } : {}) };
+  return { command: runtime, args: runtimeArgs, env };
 }
 
 type Json = { [key: string]: unknown };

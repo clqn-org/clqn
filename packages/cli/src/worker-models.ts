@@ -1,14 +1,14 @@
 import { modelIdSchema, supportedModelsSchema } from '@clqn/shared';
 import { type WorkerProvider, workerProviders } from './worker-providers.js';
 
-export type WorkerSource = WorkerProvider | 'antigravity';
+export type WorkerSource = WorkerProvider;
 export interface WorkerModel {
   id: string;
   source: WorkerSource;
   model: string;
 }
 
-export const workerSources = [...(Object.keys(workerProviders) as WorkerProvider[]), 'antigravity'] as const;
+export const workerSources = Object.keys(workerProviders) as WorkerSource[];
 
 export function workerModel(id: string): WorkerModel | undefined {
   const colon = id.indexOf(':');

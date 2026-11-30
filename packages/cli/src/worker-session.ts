@@ -3,8 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { Writable } from 'node:stream';
 import { ApiError, type ChatFollowups, type WorkerCommands } from '@clqn/shared';
-import { type AgentCommand, agentOutput, codexSandbox, type Runtime } from './agent-session.js';
-import { antigravitySession } from './antigravity-worker.js';
+import { agentOutput, codexSandbox, type Runtime } from './agent-session.js';
 import type { WorkerSource } from './worker-models.js';
 import { workerProviderId } from './worker-providers.js';
 
@@ -24,7 +23,6 @@ interface WorkerSessionOptions {
   commands?: WorkerCommands | undefined;
   model?: string | null | undefined;
   provider?: WorkerSource | undefined;
-  mcp?: AgentCommand['mcp'];
   pollInterval?: number | undefined;
 }
 
@@ -119,7 +117,7 @@ interface Rpc {
 
 function codexSession(options: WorkerSessionOptions, write: Write, idle: () => void, fail: Failure): RuntimeSession {
   const { cwd, model, provider, commands = 'sandboxed' } = options;
-  const modelProvider = provider && provider !== 'antigravity' ? workerProviderId(provider) : undefined;
+  const modelProvider = provider ? workerProviderId(provider) : undefined;
   const output: Output = { tokens: 0 };
   const requests = new Map<number, Rpc>();
   const { mode: sandbox, policy } = codexSandbox[commands];
@@ -290,12 +288,7 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
     idleRevision++;
     void check();
   };
-  const session =
-    runtime === 'claude'
-      ? claudeSession(write, idle, fail)
-      : runtime === 'agy'
-        ? antigravitySession({ cwd: options.cwd!, model: options.model!, mcp: options.mcp }, write, idle, fail)
-        : codexSession(options, write, idle, fail);
+  const session = runtime === 'claude' ? claudeSession(write, idle, fail) : codexSession(options, write, idle, fail);
 
   async function check() {
     if (polling || ending || finished || error) return;
