@@ -4,7 +4,7 @@ import { type Frame, wrap } from './chat-view.js';
 import { copyCode, openLink } from './login-prompt.js';
 import { GoBack } from './setup.js';
 import { mouseReportReader, terminalSizeNotice } from './terminal.js';
-import { clip, painter, plain, width } from './text.js';
+import { cells, characters, clip, painter, plain, width } from './text.js';
 
 // docs/assets/wordmark.svg, one character per pixel.
 const wordmark = [
@@ -284,9 +284,11 @@ export function openLinkAt(links: LandingFrame['links'], column: number, row: nu
 const stripped = (text: string) => text.replace(/\x1b\[[\d;]*m|\x1b\]8;;[^\x1b]*\x1b\\/g, '');
 // The end of a long answer, so the caret stays visible while typing.
 function tail(text: string, limit: number) {
-  let rest = text;
-  while (width(rest) > limit) rest = rest.slice(1);
-  return rest;
+  const chars = characters(text);
+  let remaining = width(text);
+  let start = 0;
+  while (remaining > limit) remaining -= cells(chars[start++]!);
+  return chars.slice(start).join('');
 }
 // Pads styled text to `size` columns.
 const fit = (text: string, size: number) => text + ' '.repeat(Math.max(0, size - width(stripped(text))));

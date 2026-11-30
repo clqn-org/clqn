@@ -3,7 +3,11 @@ const segmenter = new Intl.Segmenter();
 export const characters = (text: string) => Array.from(segmenter.segment(text), ({ segment }) => segment);
 export function cells(char: string) {
   if (/^\p{Mark}+$/u.test(char)) return 0;
-  return /[\p{Extended_Pictographic}\p{Regional_Indicator}ᄀ-ᅟ⺀-꓏가-힣豈-﫿！-｠￠-￦]/u.test(char) ? 2 : 1;
+  return /[\p{Extended_Pictographic}\p{Regional_Indicator}ᄀ-ᅟ⺀-꓏가-힣豈-﫿！-｠￠-￦\u{20000}-\u{2fffd}\u{30000}-\u{3fffd}]/u.test(
+    char,
+  )
+    ? 2
+    : 1;
 }
 export const width = (text: string) => characters(text).reduce((total, char) => total + cells(char), 0);
 export function take(text: string, limit: number) {
