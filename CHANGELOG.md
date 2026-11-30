@@ -2,6 +2,13 @@
 
 [GitHub Releases](https://github.com/clqn-org/clqn/releases) holds the full release notes and installation archives. The entries below summarize published releases.
 
+## [0.5.0](https://github.com/clqn-org/clqn/releases/tag/v0.5.0) · 2026-11-30
+
+- Connect worker models from DeepSeek, Kimi Code, Grok, Mistral, Alibaba Model Studio, OpenRouter, or another compatible Responses endpoint. Gemini is available through OpenRouter.
+- Choose worker models in chat settings. Workers use their existing approval, worktree, and pull request workflow.
+- Cancel a queued assignment to release its reserved capacity, or restore its model so it can start. Active work can finish when a provider model is removed.
+- Use the official Homebrew tap for new installs. The main repository's tap continues to serve existing installs.
+
 ## [0.4.1](https://github.com/clqn-org/clqn/releases/tag/v0.4.1) · 2026-11-28
 
 - Plan independent tasks in parallel with sub-orchestrators.
