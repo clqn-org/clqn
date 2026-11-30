@@ -58,7 +58,7 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   const first = await approved('Build the feature');
   const taskId = (await run(first))!.taskId;
   const task = `/tasks/${taskId}`;
-  assert.equal((await request(worker.token, `${task}/claim`, { messageId: first })).status, 200);
+  assert.equal((await request(worker.token, `${task}/claim`, {})).status, 200);
   assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 30 })).status, 200);
 
   // Continuing needs the task to be stopped or in review, and its own worker.
@@ -88,6 +88,10 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   );
   assert.equal((await delegate('Queued already', { taskId })).response.status, 409);
   assert.equal((await request(other.token, `${task}/claim`, { messageId: retry })).status, 409);
+  const oldClient = await request(worker.token, `${task}/claim`, {});
+  assert.equal(oldClient.status, 409);
+  assert.match(await oldClient.text(), /Update clqn/);
+  assert.equal((await request(worker.token, `${task}/claim`, { messageId: first })).status, 409);
   assert.equal((await request(worker.token, `${task}/claim`, { messageId: retry })).status, 200);
   assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 20 })).status, 409);
   assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 50 })).status, 200);

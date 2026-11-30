@@ -510,14 +510,13 @@ export async function requireChatClaim(
     .select({ id: chatMessages.id, proposal: chatMessages.proposal })
     .from(chatMessages)
     .where(eq(chatMessages.taskId, taskId));
-  if (row?.id !== messageId) {
-    throw conflict(
-      messageId
-        ? 'This delegation is no longer the current approval'
-        : 'Claim a chat task with its approval message ID',
-    );
-  }
+  if (messageId !== undefined && row?.id !== messageId)
+    throw conflict('This delegation is no longer the current approval');
   if (!row) return;
+  // Released CLIs omit the approval ID. A first native delegation has its own task ID, which is never reused
+  // without a continuation proposal. Configured workers and continuations both require the newer CLI.
+  if (messageId === undefined && (row.proposal?.taskId || supportedModels != null))
+    throw conflict('Update clqn to claim this delegation with its approval message ID');
   const model = row.proposal?.model ?? null;
   if (!supportsWorkerModel(supportedModels, model))
     throw new ApiError(409, 'MODEL_NOT_SUPPORTED', 'This task’s approved model is no longer supported by its worker');

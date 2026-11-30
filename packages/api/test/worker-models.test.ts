@@ -101,6 +101,7 @@ test('PostgreSQL: models must be supported by the worker and allowed by its owne
   assert.equal(run?.model, deepseek);
 
   const claim = () => request(workerToken, `/tasks/${run!.taskId}/claim`, { messageId: run!.messageId });
+  assert.equal(await errorCode(await request(workerToken, `/tasks/${run!.taskId}/claim`, {}), 409), 'CHAT_CONFLICT');
   assert.equal((await setModels(member.token, [grok])).status, 200);
   assert.equal(await errorCode(await claim(), 409), 'MODEL_NOT_SUPPORTED');
   assert.equal((await setModels(member.token, supportedModels)).status, 200);
@@ -127,14 +128,18 @@ test('PostgreSQL: models must be supported by the worker and allowed by its owne
   await setLegacyProposal(native);
   assert.equal((await approveLegacy()).status, 200);
   const legacyRun = (await state()).runs.find((run) => run.messageId === legacyMessage)!;
-  const claimLegacy = () => request(legacy.token, `/tasks/${legacyRun.taskId}/claim`, { messageId: legacyMessage });
+  const claimLegacy = (messageId?: string) => request(legacy.token, `/tasks/${legacyRun.taskId}/claim`, { messageId });
   await setLegacyProposal(grok);
+  assert.equal(await errorCode(await claimLegacy(legacyMessage), 409), 'MODEL_NOT_SUPPORTED');
   assert.equal(await errorCode(await claimLegacy(), 409), 'MODEL_NOT_SUPPORTED');
   await setLegacyProposal(native);
   assert.equal((await setAllowedModels(['another-native-model'])).status, 200);
+  assert.equal(await errorCode(await claimLegacy(legacyMessage), 409), 'MODEL_NOT_ALLOWED');
   assert.equal(await errorCode(await claimLegacy(), 409), 'MODEL_NOT_ALLOWED');
   assert.equal((await state()).runs.find(({ messageId }) => messageId === legacyMessage)?.status, 'queued');
   assert.equal((await setAllowedModels([native])).status, 200);
+  assert.equal(await errorCode(await claimLegacy(randomUUID()), 409), 'CHAT_CONFLICT');
+  // The released CLI omits the ID. A first native assignment still works with that request.
   assert.equal((await claimLegacy()).status, 200);
 });
 
