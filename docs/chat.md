@@ -113,8 +113,10 @@ Press **Ctrl+G** for tokens and active agents over time, tokens by member and by
 
 ## How tokens are counted
 
-A worker's tokens are its input, cache writes, and output, summed over the run. Cache reads are left out: each call resends the whole conversation, mostly from the prompt cache, so counting those reads would count the same context again on every call. For Codex, cached input is subtracted from input tokens.
+A worker's tokens are its input, cache writes, and output, summed over the run. They are counted as the worker streams them, so a worker that is stopped partway through still reports what it used. Cache reads are left out: each call resends the whole conversation, mostly from the prompt cache, so counting those reads would count the same context again on every call. For Codex, cached input is subtracted from input tokens.
 
 Tokens are not dollars: cache writes and output cost more per token than plain input. Orchestrator runs are not counted.
 
 While a task is queued or running, its estimate is reserved against your token limit. When the worker reports usage, the real count replaces the estimate. Finished work with no report counts at its estimate.
+
+The estimate only decides whether a task can start. While your workers run, clqn adds what they have actually used to your reported usage. A worker that takes the total past your token limit is stopped, and its usage is still reported. Ask the orchestrator to continue the task after you raise your limit.
