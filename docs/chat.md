@@ -78,20 +78,33 @@ Press **Ctrl+S**. Move with **↑ ↓** (or **Tab**), change a value with **← 
 | Host model | Clan leaders and nominated backups can enter a model ID for their local orchestrator runtime. A stronger reasoning model is recommended. Blank uses the runtime default. Changes apply to new routing and planning turns |
 | Worker commands | What your agents may run: **Off**, **Sandboxed** (default, inside the agent's sandbox), or **Unrestricted** |
 | Agents | Which installed agent CLIs (Claude Code, Codex) the orchestrator can use |
-| OpenRouter models | Comma-separated OpenRouter model IDs for a worker on this device. Blank turns the worker off |
+| Worker models | Comma-separated `source:model` IDs for configured workers on this device. Blank turns those workers off |
 | Backup hosting | Nominated [backup hosts](#set-up-backup-hosts) only. **On** lets this device host the orchestrator when the leader is offline |
 | Invite | Leaders only. Type a teammate's email and press **Enter** to invite them. Invitations expire after seven days |
 | Sign out | Revoke this computer's sign-in |
 
-### Add an OpenRouter worker
+### Connect worker models
 
-1. Install or update [Codex CLI](https://github.com/openai/codex) and create an [OpenRouter API key](https://openrouter.ai/settings/keys). Set `CLQN_OPENROUTER_API_KEY` in the environment you use to launch `clqn`.
-2. Open **Ctrl+S → OpenRouter models** and enter one or more exact IDs from the [OpenRouter catalog](https://openrouter.ai/models). Choose models that support tool calling. Save the settings.
-3. Ask for a task in chat. You can name the model in your request. A spawn approval shows the exact model, and the worker uses your OpenRouter account for inference.
+1. Connect the account you want to use. For Gemini through [Antigravity CLI](https://antigravity.google/docs/cli/overview/), run `clqn agent login antigravity` and sign in with Google. For an API-key source in the table, install or update [Codex CLI](https://github.com/openai/codex) and set the key in the environment where you launch `clqn`.
+2. Open **Ctrl+S → Worker models**, enter model IDs separated by commas, and save. Choose models with tool calling support.
+3. Ask for work in chat. You can name the model in your request. The approval shows the selected model, and the task runs in the worker’s local worktree after approval.
 
-Examples include `google/gemini-4-neon`, `x-ai/grok-4.7`, `deepseek/deepseek-v4.1-flash`, `moonshotai/kimi-k3.1-pro`, `qwen/qwen4-max`, `mistralai/mistral-medium-3-5`, and `z-ai/glm-5.3-flash`.
+| Model source | Account setup | Example ID |
+| --- | --- | --- |
+| [Gemini via Antigravity](https://antigravity.google/docs/install/) | Google sign-in | `antigravity:gemini-4-neon` |
+| [DeepSeek](https://api-docs.deepseek.com/guides/responses_api/) | `CLQN_DEEPSEEK_API_KEY` | `deepseek:deepseek-flash` |
+| [Kimi Code](https://www.kimi.com/code/docs/en/third-party-tools/codex.html) | `CLQN_KIMI_API_KEY` | `kimi:k3.1-pro` |
+| [Grok](https://docs.x.ai/developers/rest-api-reference/inference/responses) | `CLQN_GROK_API_KEY` | `grok:grok-4.7` |
+| [Mistral](https://docs.mistral.ai/inference/conversations/responses/) | `CLQN_MISTRAL_API_KEY` | `mistral:mistral-large-4` |
+| [Alibaba Model Studio](https://www.alibabacloud.com/help/en/model-studio/compatibility-with-openai-responses-api) | `CLQN_QWEN_API_KEY` | `qwen:qwen3.7-max` or `qwen:glm-5.3` |
+| [OpenRouter](https://openrouter.ai/models) | `CLQN_OPENROUTER_API_KEY` | `openrouter:google/gemini-4-neon` or `openrouter:z-ai/glm-5.3-flash` |
+| Custom Responses endpoint | `CLQN_RESPONSES_API_KEY` and `CLQN_RESPONSES_BASE_URL` | `responses:your-model-id` |
 
-The model list is saved for this clan and device. The clqn server receives the model IDs so it can match work and enforce your **Models** setting. The API key is read from the local environment when launching this worker. OpenRouter and the selected model provider receive the task context needed for inference. The clan host still uses its separate host model settings.
+The custom base URL must use HTTPS and end before `/responses`. It can point to a regional API or to a provider with a compatible Responses endpoint. For OpenRouter, use the full catalog ID after `openrouter:`. OpenRouter routes the request and bills it to your OpenRouter account. The other entries send inference directly to the configured provider.
+
+Antigravity uses a clqn-specific sign-in profile for the same Google account and its plan. It receives follow-up messages between turns. In macOS testing, Antigravity's file-edit tools could write to the worktree and its sandbox blocked shell writes. Worktrees with Antigravity hooks, MCP servers, or plugins need one of the other worker runtimes because Antigravity loads those customizations at startup.
+
+The list is saved for this clan and device. clqn shares the model IDs with the server so it can match work and enforce your **Models** setting. Use the same ID in your allowlist if you restrict models. The provider key stays in the local environment and is passed only to the selected worker runtime. The provider receives the task context needed for inference.
 
 ## Metrics
 

@@ -67,7 +67,7 @@ Everyone freely prompts the orchestrator. When the orchestrator wants to start a
 
 Press <kbd>Ctrl</kbd>+<kbd>S</kbd> for settings and <kbd>Ctrl</kbd>+<kbd>G</kbd> for graphs and metrics. See the [chat guide](docs/chat.md) for every key.
 
-Members can [add an OpenRouter worker](docs/chat.md#add-an-openrouter-worker) to run Gemini, Grok, DeepSeek, Kimi, and other tool-capable models on their own machine through Codex CLI.
+Members can [connect worker models](docs/chat.md#connect-worker-models) for direct providers or OpenRouter. Workers run on the member’s machine after approval in chat.
 
 ## Documentation
 
