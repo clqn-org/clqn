@@ -113,16 +113,18 @@ test('long questions wrap and long answers keep their end in view', () => {
 
 test('long answers clip whole graphemes from the left and keep the cursor aligned', () => {
   for (const [answer, suffix] of [
-    ['𠮷' + 'a'.repeat(22), 'a'.repeat(22)],
-    ['𠮷\u0301' + 'a'.repeat(22), 'a'.repeat(22)],
-    ['👩‍💻' + 'a'.repeat(22), 'a'.repeat(22)],
-    ['e\u0301' + 'a'.repeat(23), 'a'.repeat(23)],
-    ['𠮷' + 'a'.repeat(21), '𠮷' + 'a'.repeat(21)],
+    [`𠮷${'a'.repeat(22)}`, 'a'.repeat(22)],
+    [`𠮷\u0301${'a'.repeat(22)}`, 'a'.repeat(22)],
+    [`👩‍💻${'a'.repeat(22)}`, 'a'.repeat(22)],
+    [`e\u0301${'a'.repeat(23)}`, 'a'.repeat(23)],
+    [`𠮷${'a'.repeat(21)}`, `𠮷${'a'.repeat(21)}`],
   ] as const) {
     const frame = landingFrame(view({ columns: 28, prompt: { question: 'Clan name: ', answer } }));
     const lines = frame.lines.map(strip);
-    assert.ok(lines.every((line) => line.isWellFormed()), answer);
-    assert.ok(lines.every((line) => width(line) <= 28), answer);
+    for (const line of lines) {
+      assert.doesNotMatch(line, /\p{Surrogate}/u, answer);
+      assert.ok(width(line) <= 28, answer);
+    }
     const { row, column } = frame.cursor!;
     assert.equal(lines[row], `│ ${suffix}${' '.repeat(24 - width(suffix))} │`);
     assert.equal(column, 2 + width(suffix));
