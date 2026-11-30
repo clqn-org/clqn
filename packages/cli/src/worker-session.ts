@@ -3,7 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { Writable } from 'node:stream';
 import { ApiError, type ChatFollowups, type WorkerCommands } from '@clqn/shared';
-import { agentOutput, codexSandbox, openRouterProvider, type Runtime, type WorkerProvider } from './agent-session.js';
+import { type AgentCommand, agentOutput, codexSandbox, type Runtime } from './agent-session.js';
+import { antigravitySession } from './antigravity-worker.js';
+import type { WorkerSource } from './worker-models.js';
+import { workerProviderId } from './worker-providers.js';
 
 type Json = Record<string, unknown>;
 type Output = ReturnType<typeof agentOutput>;
@@ -20,7 +23,8 @@ interface WorkerSessionOptions {
   cwd?: string | undefined;
   commands?: WorkerCommands | undefined;
   model?: string | null | undefined;
-  provider?: WorkerProvider | undefined;
+  provider?: WorkerSource | undefined;
+  mcp?: AgentCommand['mcp'];
   pollInterval?: number | undefined;
 }
 
@@ -115,6 +119,7 @@ interface Rpc {
 
 function codexSession(options: WorkerSessionOptions, write: Write, idle: () => void, fail: Failure): RuntimeSession {
   const { cwd, model, provider, commands = 'sandboxed' } = options;
+  const modelProvider = provider && provider !== 'antigravity' ? workerProviderId(provider) : undefined;
   const output: Output = { tokens: 0 };
   const requests = new Map<number, Rpc>();
   const { mode: sandbox, policy } = codexSandbox[commands];
@@ -167,7 +172,7 @@ function codexSession(options: WorkerSessionOptions, write: Write, idle: () => v
     const result = await request('thread/start', {
       cwd,
       model,
-      ...(provider ? { modelProvider: openRouterProvider } : {}),
+      ...(modelProvider ? { modelProvider } : {}),
       approvalPolicy: 'never',
       sandbox,
       config,
@@ -177,7 +182,7 @@ function codexSession(options: WorkerSessionOptions, write: Write, idle: () => v
       approved.type !== policy ||
       result.approvalPolicy !== 'never' ||
       (model && result.model !== model) ||
-      (provider && result.modelProvider !== openRouterProvider)
+      (modelProvider && result.modelProvider !== modelProvider)
     )
       throw new Error('Codex did not apply the approved worker settings');
     if (commands !== 'unrestricted' && approved.networkAccess !== false)
@@ -285,7 +290,12 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
     idleRevision++;
     void check();
   };
-  const session = runtime === 'claude' ? claudeSession(write, idle, fail) : codexSession(options, write, idle, fail);
+  const session =
+    runtime === 'claude'
+      ? claudeSession(write, idle, fail)
+      : runtime === 'agy'
+        ? antigravitySession({ cwd: options.cwd!, model: options.model!, mcp: options.mcp }, write, idle, fail)
+        : codexSession(options, write, idle, fail);
 
   async function check() {
     if (polling || ending || finished || error) return;

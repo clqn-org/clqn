@@ -2,26 +2,21 @@ import { createHash } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
 import { access, readFile, stat } from 'node:fs/promises';
 import { delimiter, join, resolve } from 'node:path';
-import {
-  agentRegistrationSchema,
-  agentSchema,
-  ClqnClient,
-  modelIdSchema,
-  supportedModelsSchema,
-  type WorkerCommands,
-} from '@clqn/shared';
+import { agentRegistrationSchema, agentSchema, ClqnClient, modelIdSchema, type WorkerCommands } from '@clqn/shared';
 import { configDirectory, writePrivateJson } from './config.js';
+import { parseWorkerModels, type WorkerModel, type WorkerSource } from './worker-models.js';
+import { applyWorkerProvider, stripWorkerProviderKeys } from './worker-providers.js';
 
 export const runtimes = ['codex', 'claude'] as const;
-export type Runtime = (typeof runtimes)[number];
-export type WorkerProvider = 'openrouter';
-export const openRouterKey = 'CLQN_OPENROUTER_API_KEY';
-export const openRouterProvider = 'clqn_openrouter';
+export type HostRuntime = (typeof runtimes)[number];
+const workerRuntimes = [...runtimes, 'agy'] as const;
+export type Runtime = (typeof workerRuntimes)[number];
 
-export const runtimeNames: Record<Runtime, string> = { claude: 'Claude Code', codex: 'Codex' };
+export const runtimeNames: Record<Runtime, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
 
 export function orchestratorRuntime(installed: Runtime[], off: Runtime[], backup: boolean) {
-  return installed.find((runtime) => !off.includes(runtime)) ?? (backup ? undefined : installed[0]);
+  const hosts = installed.filter((runtime): runtime is HostRuntime => runtime !== 'agy');
+  return hosts.find((runtime) => !off.includes(runtime)) ?? (backup ? undefined : hosts[0]);
 }
 
 // On Windows, spawning `claude` without a shell also runs claude.com or claude.exe, and the native Claude Code
@@ -50,8 +45,8 @@ export async function installedRuntimes(
   path = process.env.PATH ?? '',
   platform = process.platform,
 ): Promise<Runtime[]> {
-  const found = await Promise.all(runtimes.map((runtime) => installed(runtime, path, platform)));
-  return runtimes.filter((_, index) => found[index]);
+  const found = await Promise.all(workerRuntimes.map((runtime) => installed(runtime, path, platform)));
+  return workerRuntimes.filter((_, index) => found[index]);
 }
 
 // Agents the member turned off on this machine. Saving what is off keeps newly installed agents on.
@@ -113,30 +108,20 @@ export async function saveOrchestratorModel(
   await writePrivateJson(hostingPath(`orchestrator-model/${runtime}`, server, clanId, userId), model || null);
 }
 
-export function parseOpenRouterModels(text: string) {
-  if (!text.trim()) return [];
-  const models = text.split(',').map((model) => model.trim());
-  if (
-    !supportedModelsSchema.safeParse(models).success ||
-    models.some((model) => !/^[\w.-]+\/[\w.-]+(?::[\w.-]+)?$/.test(model) || model.startsWith('openrouter/'))
-  )
-    throw new Error('Enter up to 16 distinct OpenRouter model IDs as provider/model, separated by commas');
-  return models;
-}
-
-export async function readOpenRouterModels(server: string, clanId: string, userId: string): Promise<string[]> {
-  try {
-    const file = hostingPath('openrouter-models', server, clanId, userId);
-    const text: unknown = JSON.parse(await readFile(file, 'utf8'));
-    return typeof text === 'string' ? parseOpenRouterModels(text) : [];
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
+export async function readWorkerModels(server: string, clanId: string, userId: string): Promise<WorkerModel[]> {
+  for (const directory of ['worker-models', 'openrouter-models']) {
+    try {
+      const text: unknown = JSON.parse(await readFile(hostingPath(directory, server, clanId, userId), 'utf8'));
+      return typeof text === 'string' ? parseWorkerModels(text) : [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
   }
+  return [];
 }
 
-export function saveOpenRouterModels(server: string, clanId: string, userId: string, models: string[]) {
-  return writePrivateJson(hostingPath('openrouter-models', server, clanId, userId), models.join(', '));
+export function saveWorkerModels(server: string, clanId: string, userId: string, models: WorkerModel[]) {
+  return writePrivateJson(hostingPath('worker-models', server, clanId, userId), models.map(({ id }) => id).join(', '));
 }
 
 export type AgentProfile = {
@@ -147,7 +132,7 @@ export type AgentProfile = {
   runtime?: Runtime | undefined;
 };
 
-export function agentProfilePath(server: string, agentId: string, provider?: WorkerProvider): string {
+export function agentProfilePath(server: string, agentId: string, provider?: WorkerSource): string {
   const origin = new URL(server).origin;
   const hash = createHash('sha256').update(origin).digest('hex');
   // Older clqn versions must never treat a provider worker as a regular Codex worker.
@@ -162,7 +147,7 @@ export async function readAgentProfile(path: string): Promise<AgentProfile | und
       clanId: agentSchema.shape.clanId.parse(value.clanId),
       server: new URL(value.server).origin,
       token: agentRegistrationSchema.shape.token.parse(value.token),
-      runtime: runtimes.find((runtime) => runtime === value.runtime),
+      runtime: workerRuntimes.find((runtime) => runtime === value.runtime),
     };
     new ClqnClient(profile.server, profile.token);
     return profile;
@@ -172,7 +157,7 @@ export async function readAgentProfile(path: string): Promise<AgentProfile | und
   }
 }
 
-export async function saveAgentProfile(profile: AgentProfile, provider?: WorkerProvider): Promise<void> {
+export async function saveAgentProfile(profile: AgentProfile, provider?: WorkerSource): Promise<void> {
   await writePrivateJson(agentProfilePath(profile.server, profile.agentId, provider), profile);
 }
 
@@ -180,6 +165,7 @@ export interface AgentCommand {
   command: Runtime;
   args: string[];
   env: NodeJS.ProcessEnv;
+  mcp?: McpCommand | undefined;
 }
 
 const workerSandbox = {
@@ -206,7 +192,8 @@ interface AgentCommandOptions {
   live?: boolean | undefined;
   // Rules added to the system (Claude Code) or developer (Codex) instructions, so they hold for every turn.
   instructions?: string | undefined;
-  provider?: WorkerProvider | undefined;
+  provider?: WorkerSource | undefined;
+  antigravity?: Pick<AgentCommand, 'args' | 'env'> | undefined;
 }
 
 interface McpCommand {
@@ -277,17 +264,6 @@ function codexExecArgs(options: AgentCommandOptions, commands: WorkerCommands, m
   ];
 }
 
-const openRouterArgs = [
-  '-c',
-  `model_provider="${openRouterProvider}"`,
-  '-c',
-  `model_providers.${openRouterProvider}={name="OpenRouter",base_url="https://openrouter.ai/api/v1",env_key="${openRouterKey}",wire_api="responses"}`,
-  '-c',
-  `shell_environment_policy.exclude=["${openRouterKey}"]`,
-  '-c',
-  'web_search="disabled"',
-];
-
 function claudeArgs(
   options: AgentCommandOptions,
   commands: WorkerCommands,
@@ -341,21 +317,20 @@ export function agentCommand(runtime: Runtime, profilePath: string, options: Age
         }
       : undefined;
   let runtimeArgs: string[];
-  if (runtime === 'claude') runtimeArgs = claudeArgs(options, commands, live, npmCache, mcp);
+  if (runtime === 'agy') {
+    if (!live || options.provider !== 'antigravity' || !options.model || !options.antigravity)
+      throw new Error('Antigravity requires a worker session with an approved model');
+    runtimeArgs = options.antigravity.args;
+  } else if (runtime === 'claude') runtimeArgs = claudeArgs(options, commands, live, npmCache, mcp);
   else if (live) runtimeArgs = codexLiveArgs(commands, mcp);
   else runtimeArgs = codexExecArgs(options, commands, mcp);
 
-  const env = { ...process.env };
-  if (options.provider) {
+  const env = runtime === 'agy' ? { ...options.antigravity!.env } : { ...process.env };
+  if (options.provider && options.provider !== 'antigravity') {
     if (runtime !== 'codex' || options.role !== 'worker' || !options.model)
-      throw new Error('OpenRouter requires a Codex worker with an approved model');
-    if (!env[openRouterKey]?.trim()) throw new Error(`Set ${openRouterKey} to run the OpenRouter worker`);
-    const codexHome = resolve(configDirectory(), 'openrouter-codex');
-    mkdirSync(codexHome, { recursive: true, mode: 0o700 });
-    env.CODEX_HOME = codexHome;
-    // exec ends in the stdin marker. Keep launch options before it in either mode.
-    runtimeArgs.splice(live ? runtimeArgs.length : runtimeArgs.length - 1, 0, ...openRouterArgs);
-  } else delete env[openRouterKey];
+      throw new Error('This provider requires a Codex worker with an approved model');
+    applyWorkerProvider(options.provider, runtimeArgs, env, live);
+  } else stripWorkerProviderKeys(env);
   if (mcp) env.CLQN_AGENT_PROFILE = profilePath;
   else delete env.CLQN_AGENT_PROFILE;
   if (runtime === 'claude' && commands === 'sandboxed') {
@@ -364,7 +339,7 @@ export function agentCommand(runtime: Runtime, profilePath: string, options: Age
   }
   delete env.CLQN_TOKEN;
   delete env.CLQN_CLAN_ID;
-  return { command: runtime, args: runtimeArgs, env };
+  return { command: runtime, args: runtimeArgs, env, ...(runtime === 'agy' ? { mcp } : {}) };
 }
 
 type Json = { [key: string]: unknown };

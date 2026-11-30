@@ -21,6 +21,7 @@ import {
   runtimes,
   saveAgentProfile,
 } from './agent-session.js';
+import { signInAntigravity } from './antigravity-worker.js';
 import { runChat } from './chat.js';
 import { hostedServer, preferredServer, readConfig, writeConfig } from './config.js';
 import { localRepository } from './git.js';
@@ -317,6 +318,15 @@ const agentSummary = (entry: Agent) => ({
   ...(entry.alias ? { alias: entry.alias } : {}),
 });
 const runtimeOption = () => new Option('--runtime <name>', 'agent runtime').choices(runtimes);
+agent
+  .command('login <runtime>')
+  .description('Sign in to a worker runtime in its clqn profile')
+  .action(async (runtime: string) => {
+    if (runtime !== 'antigravity') throw new Error('Use clqn agent login antigravity to connect a Google account');
+    if (sessionProfile || !process.stdin.isTTY) throw new Error('Run this from your personal terminal');
+    await signInAntigravity();
+    output({ runtime, connected: true }, 'Signed in. Add an Antigravity model in clqn under Ctrl+S → Worker models.');
+  });
 const rememberAgent = async (result: { agent: Agent; token: string }, runtime?: Runtime) => {
   const entry = result.agent;
   try {

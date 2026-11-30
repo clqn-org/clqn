@@ -14,7 +14,7 @@ import {
   type SendChat,
 } from '@clqn/shared';
 import type { AgentChoices } from './agent-runner.js';
-import { orchestratorRuntime, parseOpenRouterModels, type Runtime, runtimes } from './agent-session.js';
+import { orchestratorRuntime, type Runtime, runtimes } from './agent-session.js';
 import {
   backupHostingField,
   characters,
@@ -23,7 +23,6 @@ import {
   deleteClanField,
   type Frame,
   messageLines,
-  openRouterModelsField,
   orchestratorModelField,
   painter,
   plain,
@@ -33,12 +32,14 @@ import {
   settingsLines,
   threaded,
   transcriptColumns,
+  workerModelsField,
 } from './chat-view.js';
 import { type LandingFrame, type LandingView, openLinkAt } from './landing.js';
 import { metricsFrame } from './metrics-view.js';
 import { chatMerger, chatPullRequests, pullRequestKey, pullRequestsFrame } from './pull-requests.js';
 import { leftoverNotice } from './setup.js';
 import { mouseReportReader, terminalSizeNotice, terminalText } from './terminal.js';
+import { parseWorkerModels, type WorkerModel } from './worker-models.js';
 
 const ctrlShortcuts: Record<string, string> = { s: 'f2', p: 'f3', q: 'f4', g: 'f5', l: 'f6' };
 const help = (error: unknown) => (error instanceof Error ? error.message : 'Request failed');
@@ -90,7 +91,7 @@ export interface ChatAgents {
   choices(userId: string): Promise<AgentChoices>;
   choose(off: Runtime[]): Promise<void>;
   setOrchestratorModel(userId: string, runtime: Runtime, model: string): Promise<void>;
-  setOpenRouterModels(userId: string, models: string[]): Promise<void>;
+  setWorkerModels(userId: string, models: WorkerModel[]): Promise<void>;
   backupHosting(): boolean | undefined;
   setBackupHosting(enabled: boolean): Promise<void>;
   // Running tasks this member can stop, with when this machine started each.
@@ -430,9 +431,9 @@ export async function runChat(
         allowedModels: models(modelText),
       };
       const chosen = setup.agents;
-      const openRouterModels =
-        chosen?.openRouterModels !== undefined && chosen.openRouterModels !== saved?.openRouterModels
-          ? parseOpenRouterModels(chosen.openRouterModels)
+      const workerModels =
+        chosen?.workerModels !== undefined && chosen.workerModels !== saved?.workerModels
+          ? parseWorkerModels(chosen.workerModels)
           : undefined;
       if (chosen && agents && saved) {
         for (const runtime of runtimes) {
@@ -446,7 +447,7 @@ export async function runChat(
         setup.originalPlannerLimit = plannerLimit;
       }
       if (chosen && agents) {
-        if (openRouterModels) await agents.setOpenRouterModels(actor.id, openRouterModels);
+        if (workerModels) await agents.setWorkerModels(actor.id, workerModels);
         if (chosen.off.join() !== saved?.off.join()) await agents.choose(chosen.off);
         saved = chosen;
       }
@@ -609,7 +610,7 @@ export async function runChat(
       setup.deleteText !== undefined,
       setup.plannerText !== undefined,
       runtime !== undefined,
-      setup.agents?.openRouterModels !== undefined,
+      setup.agents?.workerModels !== undefined,
     );
     if (key.name === 'escape') {
       if (!state) {
@@ -657,13 +658,13 @@ export async function runChat(
         setup.field = fields[(fields.indexOf(setup.field) + 1) % fields.length]!;
         replaceField = true;
       }
-    } else if (setup.field === openRouterModelsField && setup.agents?.openRouterModels !== undefined) {
-      let models = setup.agents.openRouterModels;
+    } else if (setup.field === workerModelsField && setup.agents?.workerModels !== undefined) {
+      let models = setup.agents.workerModels;
       if (key.name === 'backspace') models = models.slice(0, -1);
       else if (text && /^[^\x00-\x1f\x7f-\x9f]+$/.test(text) && !key.ctrl && !key.meta)
         models = ((replaceField ? '' : models) + text).slice(0, 3300);
       else return;
-      setup.agents = { ...setup.agents, openRouterModels: models };
+      setup.agents = { ...setup.agents, workerModels: models };
       replaceField = false;
     } else if (setup.field === orchestratorModelField && runtime && setup.agents) {
       const choices = setup.agents;
@@ -820,7 +821,7 @@ export async function runChat(
         else if (setup?.inviteText !== undefined && setup.field === 6) {
           setup.inviteText = ((replaceField ? '' : setup.inviteText) + plain(paste).trim()).slice(0, 254);
           replaceField = false;
-        } else if (setup?.field === orchestratorModelField || setup?.field === openRouterModelsField)
+        } else if (setup?.field === orchestratorModelField || setup?.field === workerModelsField)
           setupKey(paste.trim(), {});
         paste = undefined;
         draw();

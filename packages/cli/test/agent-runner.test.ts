@@ -23,13 +23,13 @@ import {
   agentOutput,
   agentProfilePath,
   installedRuntimes,
-  openRouterKey,
-  parseOpenRouterModels,
   readAgentsOff,
   readBackupHosting,
   saveAgentProfile,
   saveBackupHosting,
 } from '../src/agent-session.js';
+import { parseWorkerModels } from '../src/worker-models.js';
+import { workerProviders } from '../src/worker-providers.js';
 
 const server = 'http://127.0.0.1:9';
 const clanId = randomUUID();
@@ -1116,7 +1116,7 @@ test('each installed agent that is on becomes a worker; turning one off revokes 
     installed: ['codex', 'claude'],
     off: [],
     orchestratorModels: { codex: '', claude: '' },
-    openRouterModels: '',
+    workerModels: '',
   };
   assert.deepEqual(await runner.choices(userId), choices);
   runner.update(chatState());
@@ -1135,31 +1135,34 @@ test('each installed agent that is on becomes a worker; turning one off revokes 
   assert.deepEqual(await runner.choices(userId), choices);
 });
 
-test('an opt-in OpenRouter worker advertises and starts only an approved model with its own configuration', async (t) => {
+test('configured direct and gateway workers advertise their own models and start only approved work', async (t) => {
   const f = await fixture(t);
-  const previousKey = process.env[openRouterKey];
-  process.env[openRouterKey] = 'test-worker-key';
+  const keys = [workerProviders.openrouter.keyEnv, workerProviders.deepseek.keyEnv];
+  const previous = keys.map((key) => process.env[key]);
+  process.env[keys[0]!] = 'test-gateway-key';
+  process.env[keys[1]!] = 'test-direct-key';
   t.after(() => {
-    if (previousKey === undefined) delete process.env[openRouterKey];
-    else process.env[openRouterKey] = previousKey;
+    keys.forEach((key, index) => {
+      if (previous[index] === undefined) delete process.env[key];
+      else process.env[key] = previous[index];
+    });
   });
-  const models = parseOpenRouterModels('google/gemini-test, moonshotai/kimi-test');
-  assert.throws(() => parseOpenRouterModels('openrouter/auto'));
-  const id = randomUUID();
-  let registered: (ReturnType<typeof agent> & { supportedModels: string[] }) | undefined;
+  const models = parseWorkerModels('openrouter:google/gemini-test, deepseek:deepseek-flash');
+  assert.throws(() => parseWorkerModels('openrouter/auto'));
+  const registered = new Map<string, ReturnType<typeof agent> & { supportedModels: string[] }>();
   const transitions: string[] = [];
   const api = {
     whoami: async () => ({ id: userId, email: 'member@example.com' }),
-    listAgents: async () => ({ agents: registered ? [registered] : [] }),
+    listAgents: async () => ({ agents: [...registered.values()] }),
     registerAgent: async (_clan: string, name: string, role: 'worker', _alias: string, supportedModels: string[]) => {
       assert.equal(role, 'worker');
-      assert.deepEqual(supportedModels, models);
-      registered = { ...agent(id, role), name, supportedModels };
-      return { agent: registered, token: token('r') };
+      const worker = { ...agent(randomUUID(), role), name, supportedModels };
+      registered.set(worker.id, worker);
+      return { agent: worker, token: token('r') };
     },
     revokeAgent: async (_clan: string, workerId: string) => {
-      assert.equal(workerId, id);
-      registered = { ...registered!, active: false };
+      assert.ok(registered.has(workerId));
+      registered.set(workerId, { ...registered.get(workerId)!, active: false });
     },
   } as unknown as ClqnClient;
   const workerApi = {
@@ -1179,11 +1182,16 @@ test('an opt-in OpenRouter worker advertises and starts only an approved model w
   });
   t.after(() => runner.stop());
   await runner.choose(['codex']);
-  await runner.setOpenRouterModels(userId, models);
+  await runner.setWorkerModels(userId, models);
   runner.update(chatState());
-  await until(() => registered !== undefined);
+  await until(() => registered.size === 2);
   assert.equal(f.spawned.length, 0);
-  assert.equal((await runner.choices(userId)).openRouterModels, models.join(', '));
+  assert.equal((await runner.choices(userId)).workerModels, models.map(({ id }) => id).join(', '));
+  assert.deepEqual(
+    [...registered.values()].map(({ supportedModels }) => supportedModels),
+    models.map(({ id }) => [id]),
+  );
+  const id = [...registered.values()].find(({ name }) => name.startsWith('DeepSeek'))!.id;
 
   runner.update(
     chatState({
@@ -1195,7 +1203,7 @@ test('an opt-in OpenRouter worker advertises and starts only an approved model w
           workerId: id,
           taskId: randomUUID(),
           estimatedTokens: 500,
-          model: models[1],
+          model: models[1]?.id,
           status: 'queued',
           tokens: null,
         },
@@ -1205,20 +1213,58 @@ test('an opt-in OpenRouter worker advertises and starts only an approved model w
   await until(() => f.spawned.length === 1);
   const worker = f.spawned[0]!;
   assert.deepEqual(transitions, ['claim']);
-  assert.equal(worker.args[worker.args.indexOf('-m') + 1], models[1]);
-  assert.ok(worker.args.includes(`shell_environment_policy.exclude=["${openRouterKey}"]`));
-  assert.equal(worker.env[openRouterKey], 'test-worker-key');
-  assert.equal(worker.env.CLQN_AGENT_PROFILE, agentProfilePath(server, id, 'openrouter'));
-  assert.equal(worker.env.CODEX_HOME, join(f.directory, 'openrouter-codex'));
-  assert.ok(worker.args.every((arg) => !arg.includes('test-worker-key')));
+  assert.equal(worker.args[worker.args.indexOf('-m') + 1], models[1]?.model);
+  assert.ok(worker.args.includes(`shell_environment_policy.exclude=["${keys[1]}"]`));
+  assert.equal(worker.env[keys[0]!], undefined);
+  assert.equal(worker.env[keys[1]!], 'test-direct-key');
+  assert.equal(worker.env.CLQN_AGENT_PROFILE, agentProfilePath(server, id, 'deepseek'));
+  assert.equal(worker.env.CODEX_HOME, join(f.directory, 'deepseek-codex'));
+  assert.ok(worker.args.every((arg) => !arg.includes('test-direct-key')));
   assert.equal(
-    agentCommand('codex', '/profile', { project: '/project', role: 'orchestrator' }).env[openRouterKey],
+    agentCommand('codex', '/profile', { project: '/project', role: 'orchestrator' }).env[keys[1]!],
     undefined,
   );
   worker.child.finish(0);
   await until(() => transitions.includes('complete'));
-  await runner.setOpenRouterModels(userId, []);
-  await until(() => registered?.active === false);
+  await runner.setWorkerModels(userId, []);
+  await until(() => [...registered.values()].every(({ active }) => !active));
+});
+
+test('a signed-in Antigravity worker can connect on a device with only agy installed', async (t) => {
+  const f = await fixture(t);
+  const profile = join(f.directory, 'antigravity');
+  await mkdir(profile);
+  await writeFile(join(profile, 'connected.json'), 'true');
+  const registrations: { role: string; models: string[] }[] = [];
+  const api = {
+    whoami: async () => ({ id: userId, email: 'member@example.com' }),
+    listAgents: async () => ({ agents: [] }),
+    registerAgent: async (
+      _clan: string,
+      name: string,
+      role: 'worker' | 'orchestrator',
+      _alias: string,
+      models: string[],
+    ) => {
+      registrations.push({ role, models });
+      return { agent: { ...agent(randomUUID(), role), name }, token: token('a') };
+    },
+  } as unknown as ClqnClient;
+  const runner = startAgentRunner({
+    api,
+    server,
+    clanId,
+    project: f.directory,
+    spawn: f.spawn,
+    runtimes: async () => ['agy'],
+  });
+  t.after(() => runner.stop());
+  await runner.setWorkerModels(userId, parseWorkerModels('antigravity:gemini-4-neon'));
+  runner.update(hostingState(null));
+  await until(() => registrations.length > 0);
+  assert.deepEqual(registrations, [{ role: 'worker', models: ['antigravity:gemini-4-neon'] }]);
+  assert.equal((await runner.choices(userId)).workerModels, 'antigravity:gemini-4-neon');
+  assert.equal(f.spawned.length, 0);
 });
 
 test('workers run commands as the member allows: off, sandboxed by default, or unrestricted', async (t) => {

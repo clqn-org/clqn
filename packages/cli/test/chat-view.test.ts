@@ -4,13 +4,13 @@ import { type ChatMessage, type ChatState, defaultChatSettings } from '@clqn/sha
 import {
   chatFrame,
   messageLines,
-  openRouterModelsField,
   orchestratorModelField,
   painter,
   plannerLimitField,
   settingsFields,
   settingsLines,
   threaded,
+  workerModelsField,
 } from '../src/chat-view.js';
 
 const message: ChatMessage = {
@@ -80,26 +80,26 @@ test('host settings show the orchestrator model and recommend stronger reasoning
   assert.match(render({ orchestratorRuntime: 'claude' }), /A stronger reasoning model is recommended/);
 });
 
-test('OpenRouter model settings are separate from the host model', () => {
+test('worker model settings are separate from the host model', () => {
   const settings = {
     value: defaultChatSettings,
     tokenText: '',
     agentText: '',
     modelText: '',
-    field: openRouterModelsField,
+    field: workerModelsField,
     action: 'Save settings',
     orchestratorRuntime: 'codex' as const,
     agents: {
       installed: ['codex' as const],
       off: [],
       orchestratorModels: { codex: 'host-model', claude: '' },
-      openRouterModels: 'google/gemini-test',
+      workerModels: 'antigravity:gemini-test, deepseek:deepseek-flash',
     },
   };
   const lines = settingsLines(settings, 72, painter(false), 24, '').join('\n');
-  assert.match(lines, /› OpenRouter models {2}google\/gemini-test/);
+  assert.match(lines, /› Worker models +antigravity:gemini-test, deepseek:deepseek-flash/);
   assert.match(lines, /Host model +host-model/);
-  assert.match(lines, /CLQN_OPENROUTER_API_KEY/);
+  assert.match(lines, /source:model/);
 });
 
 test('answers sit right below the message they answer', () => {

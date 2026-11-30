@@ -6,7 +6,8 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import { agentCommand, openRouterProvider } from '../src/agent-session.js';
+import { agentCommand } from '../src/agent-session.js';
+import { workerProviderId } from '../src/worker-providers.js';
 import { runWorkerSession } from '../src/worker-session.js';
 
 class Worker extends EventEmitter {
@@ -205,7 +206,7 @@ test('an OpenRouter worker refuses to start a turn if Codex selects another prov
   worker.event({ id: (await worker.received(0)).id, result: {} });
   worker.event({ id: (await worker.received(2)).id, result: { config: {} } });
   const start = await worker.received(3);
-  assert.equal((start.params as { modelProvider: string }).modelProvider, openRouterProvider);
+  assert.equal((start.params as { modelProvider: string }).modelProvider, workerProviderId('openrouter'));
   worker.event({
     id: start.id,
     result: {

@@ -1,7 +1,7 @@
 import { type ChatMessage, type ChatSettings, type ChatState, defaultPlannerLimit } from '@clqn/shared';
 
 import type { AgentChoices } from './agent-runner.js';
-import { type Runtime, runtimeNames } from './agent-session.js';
+import { type HostRuntime, runtimeNames } from './agent-session.js';
 import { markdownLines } from './markdown.js';
 import { terminalSizeNotice } from './terminal.js';
 import { cells, characters, clip, type Paint, pad, painter, plain, take, width } from './text.js';
@@ -89,7 +89,7 @@ interface SettingsView {
   plannerText?: string | undefined;
   // Agent CLIs on this machine; undefined until they are found.
   agents?: AgentChoices | undefined;
-  orchestratorRuntime?: Runtime | undefined;
+  orchestratorRuntime?: HostRuntime | undefined;
   // The email being typed in the leader-only Invite row; undefined hides the row.
   inviteText?: string | undefined;
   // The clan name being typed in the leader-only Delete clan row; undefined hides the row.
@@ -208,7 +208,7 @@ function compose(view: View, columns: number, paint: Paint) {
 
 function agentsText(agents: SettingsView['agents']) {
   if (!agents) return 'Checking…';
-  if (!agents.installed.length) return 'None installed · install Claude Code or Codex';
+  if (!agents.installed.length) return 'No Codex or Claude Code installed';
   return agents.installed
     .map((runtime) => `${runtimeNames[runtime]} ${agents.off.includes(runtime) ? 'off' : 'on'}`)
     .join(' · ');
@@ -219,14 +219,14 @@ export const backupHostingField = 9;
 export const deleteClanField = 10;
 export const plannerLimitField = 11;
 export const orchestratorModelField = 12;
-export const openRouterModelsField = 13;
+export const workerModelsField = 13;
 export const settingsFields = (
   hasInvite: boolean,
   hasBackup: boolean,
   hasDelete = false,
   hasPlanner = false,
   hasOrchestratorModel = false,
-  hasOpenRouterModels = false,
+  hasWorkerModels = false,
 ) => [
   0,
   1,
@@ -234,7 +234,7 @@ export const settingsFields = (
   3,
   4,
   5,
-  ...(hasOpenRouterModels ? [openRouterModelsField] : []),
+  ...(hasWorkerModels ? [workerModelsField] : []),
   ...(hasOrchestratorModel ? [orchestratorModelField] : []),
   ...(hasInvite ? [6] : []),
   ...(hasPlanner ? [plannerLimitField] : []),
@@ -254,7 +254,7 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     settings.deleteText !== undefined,
     settings.plannerText !== undefined,
     runtime !== undefined,
-    settings.agents?.openRouterModels !== undefined,
+    settings.agents?.workerModels !== undefined,
   );
   const labels = [
     `Spawn approval   ${settings.value.approval === 'manual' ? 'Manual' : 'Automatic'}`,
@@ -278,8 +278,8 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
             ? `Enter a maximum for the clan. Auto allows up to ${defaultPlannerLimit}, depending on available memory.`
             : settings.field === orchestratorModelField
               ? 'A stronger reasoning model is recommended. Enter a model ID, or leave it blank for the default. Saving applies to new turns.'
-              : settings.field === openRouterModelsField
-                ? 'Enter comma-separated provider/model IDs. Set CLQN_OPENROUTER_API_KEY before starting clqn. Blank turns this worker off.'
+              : settings.field === workerModelsField
+                ? 'Enter comma-separated source:model IDs, such as deepseek:deepseek-flash. Blank turns configured workers off.'
                 : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
   const hintLines = wrap(hint, columns).map((line) => paint(line, 'muted'));
   // In the smallest terminals, show the rows around the selected one when they do not all fit.
@@ -314,8 +314,8 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
               ? `Planners         ${plain(settings.plannerText ?? '') || 'Auto'}`
               : field === orchestratorModelField && runtime
                 ? `Host model       ${plain(settings.agents?.orchestratorModels[runtime] ?? '') || 'Default'} (${runtimeNames[runtime]})`
-                : field === openRouterModelsField
-                  ? `OpenRouter models  ${plain(settings.agents?.openRouterModels ?? '') || 'Off'}`
+                : field === workerModelsField
+                  ? `Worker models    ${plain(settings.agents?.workerModels ?? '') || 'Off'}`
                   : labels[field]!;
       const line = clip(`${field === settings.field ? '›' : ' '} ${label}`, columns);
       return field === settings.field ? paint(line, 'accent') : line;

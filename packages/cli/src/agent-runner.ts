@@ -22,24 +22,24 @@ import {
   agentCommand,
   agentOutput,
   agentProfilePath,
+  type HostRuntime,
   installedRuntimes,
-  openRouterKey,
   orchestratorRuntime,
   type Runtime,
   readAgentProfile,
   readAgentsOff,
   readBackupHosting,
-  readOpenRouterModels,
   readOrchestratorModel,
+  readWorkerModels,
   runtimeNames,
   runtimes,
   saveAgentProfile,
   saveAgentsOff,
   saveBackupHosting,
-  saveOpenRouterModels,
   saveOrchestratorModel,
-  type WorkerProvider,
+  saveWorkerModels,
 } from './agent-session.js';
+import { antigravityAccountProblem, antigravityCommand } from './antigravity-worker.js';
 import { configDirectory, writePrivateJson } from './config.js';
 import {
   commitWork,
@@ -52,6 +52,8 @@ import {
   taskWorktreeLocation,
 } from './git.js';
 import { createOrchestration } from './orchestration.js';
+import { type WorkerModel, type WorkerSource, workerSources } from './worker-models.js';
+import { workerProviderProblem, workerProviders } from './worker-providers.js';
 import { runWorkerSession, type WorkerUpdates } from './worker-session.js';
 
 type Listed = Agent & { active?: boolean | undefined };
@@ -59,7 +61,7 @@ interface Connection {
   path: string;
   profile: AgentProfile;
   runtime: Runtime;
-  provider?: WorkerProvider | undefined;
+  provider?: WorkerSource | undefined;
 }
 interface HostLease {
   id: string;
@@ -86,8 +88,8 @@ export interface AgentRunnerOptions {
 export interface AgentChoices {
   installed: Runtime[];
   off: Runtime[];
-  orchestratorModels: Record<Runtime, string>;
-  openRouterModels?: string | undefined;
+  orchestratorModels: Record<HostRuntime, string>;
+  workerModels?: string | undefined;
 }
 export interface AgentRunner {
   update(state: ChatState): void;
@@ -98,7 +100,7 @@ export interface AgentRunner {
   choices(userId: string): Promise<AgentChoices>;
   choose(off: Runtime[]): Promise<void>;
   setOrchestratorModel(userId: string, runtime: Runtime, model: string): Promise<void>;
-  setOpenRouterModels(userId: string, models: string[]): Promise<void>;
+  setWorkerModels(userId: string, models: WorkerModel[]): Promise<void>;
   backupHosting(): boolean | undefined;
   setBackupHosting(enabled: boolean): Promise<void>;
   // Running tasks this member can stop, with when this machine started each (undefined if it did not).
@@ -131,7 +133,7 @@ async function remember(
   server: string,
   result: { agent: Agent; token: string },
   runtime: Runtime,
-  provider?: WorkerProvider,
+  provider?: WorkerSource,
 ) {
   const profile = { agentId: result.agent.id, clanId: result.agent.clanId, server, token: result.token, runtime };
   await saveAgentProfile(profile, provider);
@@ -144,7 +146,7 @@ async function connect(
   agent: Listed | undefined,
   runtime: Runtime,
   register: () => Promise<{ agent: Agent; token: string }>,
-  provider?: WorkerProvider,
+  provider?: WorkerSource,
 ): Promise<Connection> {
   const { api, server, clanId } = options;
   if (agent) {
@@ -171,6 +173,10 @@ function canHost(state: ChatState, backupHosting: boolean) {
   return Boolean(state.work && hosting?.eligible && (!hosting.backup || backupHosting));
 }
 
+const providerRuntime = (provider: WorkerSource): Runtime => (provider === 'antigravity' ? 'agy' : 'codex');
+const providerLabel = (provider: WorkerSource) =>
+  provider === 'antigravity' ? runtimeNames.agy : workerProviders[provider].label;
+
 // Connect the workers this machine has enabled and an eligible host's own orchestrator.
 async function prepare(
   options: AgentRunnerOptions,
@@ -183,26 +189,32 @@ async function prepare(
     api.listAgents(clanId),
     (options.runtimes ?? installedRuntimes)(),
     readAgentsOff(),
-    readOpenRouterModels(server, clanId, user.id),
+    readWorkerModels(server, clanId, user.id),
   ]);
-  if (!installed.length)
-    throw new Error('Install Claude Code or Codex to run agents. Make sure claude or codex is on PATH.');
   const on = installed.filter((runtime) => !off.includes(runtime));
   // Workers registered from this machine, by the runtime saved with their connection.
   const local: (Connection & { agent: Listed })[] = [];
   for (const agent of agents.filter(({ ownerId, role }) => ownerId === user.id && role === 'worker')) {
     if (agent.supportedModels) {
-      const path = agentProfilePath(server, agent.id, 'openrouter');
-      const profile = await readAgentProfile(path).catch(() => undefined);
-      if (profile?.clanId === clanId) {
-        local.push({ agent, path, profile, runtime: 'codex', provider: 'openrouter' });
+      const profiles = await Promise.all(
+        workerSources.map(async (provider) => {
+          const path = agentProfilePath(server, agent.id, provider);
+          const profile = await readAgentProfile(path).catch(() => undefined);
+          return profile?.clanId === clanId
+            ? { agent, path, profile, runtime: providerRuntime(provider), provider }
+            : undefined;
+        }),
+      );
+      const configured = profiles.find((profile) => profile !== undefined);
+      if (configured) {
+        local.push(configured);
         continue;
       }
     }
     const path = agentProfilePath(server, agent.id);
     const profile = await readAgentProfile(path).catch(() => undefined);
-    if (profile && profile.clanId === clanId)
-      local.push({ agent, path, profile, runtime: profile.runtime ?? installed[0]! });
+    const runtime = profile?.runtime ?? orchestratorRuntime(installed, [], true);
+    if (profile?.clanId === clanId && runtime && runtime !== 'agy') local.push({ agent, path, profile, runtime });
   }
   const workers = new Map<string, Connection>();
   const name = handle(user.email);
@@ -223,33 +235,44 @@ async function prepare(
       workers.set(worker.profile.agentId, worker);
     }
   }
-  let workerProblem: string | undefined;
-  const openRouter = local.filter((worker) => worker.provider === 'openrouter');
-  const openRouterAvailable = installed.includes('codex') && Boolean(process.env[openRouterKey]?.trim());
-  if (models.length && !openRouterAvailable)
-    workerProblem = `OpenRouter off · ${installed.includes('codex') ? `Set ${openRouterKey}` : 'Install Codex'}`;
-  try {
-    if (models.length && openRouterAvailable) {
-      const existing = openRouter.find(({ agent }) => agent.active !== false) ?? openRouter[0];
-      if (existing && JSON.stringify(existing.agent.supportedModels) !== JSON.stringify(models))
-        await api.setAgentModels(clanId, existing.agent.id, models);
-      const base = name ? `openrouter-${name}` : 'openrouter';
+  const workerProblems: string[] = [];
+  for (const provider of workerSources) {
+    const modelsForSource = models.filter(({ source }) => source === provider).map(({ id }) => id);
+    const own = local.filter((worker) => worker.provider === provider);
+    if (!modelsForSource.length && !own.length) continue;
+    const runtime = providerRuntime(provider);
+    const label = providerLabel(provider);
+    try {
+      const unavailable = !installed.includes(runtime)
+        ? `Install ${runtimeNames[runtime]}`
+        : provider === 'antigravity'
+          ? antigravityAccountProblem()
+          : workerProviderProblem(provider);
+      if (!modelsForSource.length || unavailable) {
+        for (const { agent } of own.filter(({ agent }) => agent.active !== false))
+          await api.revokeAgent(clanId, agent.id);
+        if (modelsForSource.length) workerProblems.push(`${label} off · ${unavailable}`);
+        continue;
+      }
+      const existing = own.find(({ agent }) => agent.active !== false) ?? own[0];
+      if (existing && JSON.stringify(existing.agent.supportedModels) !== JSON.stringify(modelsForSource))
+        await api.setAgentModels(clanId, existing.agent.id, modelsForSource);
+      const base = name ? `${provider}-${name}` : provider;
       const alias = agents.some((agent) => agent.alias === base) ? `${base}-${randomBytes(3).toString('hex')}` : base;
       const worker = await connect(
         options,
         existing?.agent,
-        'codex',
-        () => api.registerAgent(clanId, `OpenRouter (${name || user.email})`, 'worker', alias, models),
-        'openrouter',
+        runtime,
+        () => api.registerAgent(clanId, `${label} (${name || user.email})`, 'worker', alias, modelsForSource),
+        provider,
       );
       workers.set(worker.profile.agentId, worker);
-    } else {
-      for (const { agent } of openRouter.filter(({ agent }) => agent.active !== false))
-        await api.revokeAgent(clanId, agent.id);
+    } catch (error) {
+      workerProblems.push(`${label} off · ${message(error)}`);
     }
-  } catch (error) {
-    workerProblem = `OpenRouter off · ${message(error)}`;
   }
+  if (!installed.length && !workerProblems.length)
+    throw new Error('Install Claude Code or Codex to run agents. Make sure claude or codex is on PATH.');
   const backup = state.orchestration?.backup ?? false;
   const hosting = canHost(state, backupHosting);
   const runtime = orchestratorRuntime(installed, off, backup);
@@ -261,7 +284,7 @@ async function prepare(
       api.registerAgent(clanId, 'Orchestrator', 'orchestrator', alias),
     );
   }
-  return { workers, orchestrator, hosting, backup, workerProblem, openRouterModels: models };
+  return { workers, orchestrator, hosting, backup, workerProblems, models };
 }
 
 interface TaskWorkspace {
@@ -423,6 +446,8 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   ) {
     const { model, commands, instructions, signal, updates, job } = launchOptions;
     const provider = connection.provider;
+    const antigravity =
+      connection.runtime === 'agy' ? await antigravityCommand(cwd, commands ?? 'sandboxed') : undefined;
     const command = agentCommand(connection.runtime, connection.path, {
       project: cwd,
       role,
@@ -431,6 +456,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       instructions,
       live: Boolean(updates),
       provider,
+      antigravity,
     });
     const log = await openLog(name, role, cwd);
     if (stopped || job?.stopped || signal?.aborted) {
@@ -453,6 +479,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           model,
           commands,
           provider,
+          mcp: command.mcp,
         });
         log.write(`\n--- exit ${result.ok ? 'completed' : (result.output.error ?? 'session failed')}\n`);
         return result;
@@ -747,9 +774,12 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           claimed = true;
           const task = await api.task(clanId, run.taskId);
           const { path: cwd, source } = await taskWorkspace(options, run.taskId, task.repository);
+          let model = run.model;
           if (connection.provider) {
-            const models = await readOpenRouterModels(options.server, clanId, identity!.id);
-            if (!run.model || !models.includes(run.model)) throw new Error('The approved OpenRouter model is disabled');
+            const models = await readWorkerModels(options.server, clanId, identity!.id);
+            const choice = models.find(({ id, source }) => id === run.model && source === connection.provider);
+            if (!choice) throw new Error('The approved worker model is disabled');
+            model = choice.model;
           }
           if (stopped || job.stopped) return;
           const { ok, output } = await launch(
@@ -759,9 +789,12 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             'worker',
             workerPrompt(run, task.description),
             {
-              model: run.model,
+              model,
               commands,
-              updates: live ? (after, signal) => api.chatFollowups(clanId, run.taskId, after, signal) : undefined,
+              updates:
+                live || connection.runtime === 'agy'
+                  ? (after, signal) => api.chatFollowups(clanId, run.taskId, after, signal)
+                  : undefined,
               job,
             },
           );
@@ -891,7 +924,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       const modelEnabled =
         !connection.provider ||
         (run.model &&
-          connections.openRouterModels.includes(run.model) &&
+          connections.models.some(({ id, source }) => id === run.model && source === connection.provider) &&
           (!state.settings.allowedModels || state.settings.allowedModels.includes(run.model)));
       if (
         run.status === 'queued' &&
@@ -932,7 +965,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           ...orchestration.status(),
           count ? `${count} agent${count === 1 ? '' : 's'} running` : '',
           leaseProblem ?? backupNotice(),
-          connections?.workerProblem ?? '',
+          ...(connections?.workerProblems ?? []),
           problem ?? '',
         ]
           .filter(Boolean)
@@ -949,19 +982,22 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
               [runtime, await readOrchestratorModel(options.server, options.clanId, userId, runtime)] as const,
           ),
         ),
-        readOpenRouterModels(options.server, options.clanId, userId),
+        readWorkerModels(options.server, options.clanId, userId),
       ]);
       return {
-        installed,
+        installed: installed.filter((runtime) => runtime !== 'agy'),
         off,
-        orchestratorModels: Object.fromEntries(models) as Record<Runtime, string>,
-        openRouterModels: installed.includes('codex') || providerModels.length ? providerModels.join(', ') : undefined,
+        orchestratorModels: Object.fromEntries(models) as Record<HostRuntime, string>,
+        workerModels:
+          installed.some((runtime) => runtime !== 'claude') || providerModels.length
+            ? providerModels.map(({ id }) => id).join(', ')
+            : undefined,
       };
     },
     setOrchestratorModel: (userId, runtime, model) =>
       saveOrchestratorModel(options.server, options.clanId, userId, runtime, model),
-    async setOpenRouterModels(userId, models) {
-      await saveOpenRouterModels(options.server, options.clanId, userId, models);
+    async setWorkerModels(userId, models) {
+      await saveWorkerModels(options.server, options.clanId, userId, models);
       reconnect();
     },
     async choose(off) {
