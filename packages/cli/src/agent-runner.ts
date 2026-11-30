@@ -29,12 +29,14 @@ import {
   readAgentsOff,
   readBackupHosting,
   readOrchestratorModel,
+  readWorkerModels,
   runtimeNames,
   runtimes,
   saveAgentProfile,
   saveAgentsOff,
   saveBackupHosting,
   saveOrchestratorModel,
+  saveWorkerModels,
 } from './agent-session.js';
 import { configDirectory, writePrivateJson } from './config.js';
 import {
@@ -48,6 +50,8 @@ import {
   taskWorktreeLocation,
 } from './git.js';
 import { createOrchestration } from './orchestration.js';
+import { type WorkerModel, type WorkerSource, workerModel, workerSources } from './worker-models.js';
+import { workerProviderProblem, workerProviders } from './worker-providers.js';
 import { runWorkerSession, type WorkerUpdates } from './worker-session.js';
 
 type Listed = Agent & { active?: boolean | undefined };
@@ -55,6 +59,8 @@ interface Connection {
   path: string;
   profile: AgentProfile;
   runtime: Runtime;
+  provider?: WorkerSource | undefined;
+  models?: string[];
 }
 interface HostLease {
   id: string;
@@ -82,6 +88,7 @@ export interface AgentChoices {
   installed: Runtime[];
   off: Runtime[];
   orchestratorModels: Record<Runtime, string>;
+  workerModels?: string | undefined;
 }
 export interface AgentRunner {
   update(state: ChatState): void;
@@ -92,16 +99,18 @@ export interface AgentRunner {
   choices(userId: string): Promise<AgentChoices>;
   choose(off: Runtime[]): Promise<void>;
   setOrchestratorModel(userId: string, runtime: Runtime, model: string): Promise<void>;
+  setWorkerModels(userId: string, models: WorkerModel[]): Promise<void>;
   backupHosting(): boolean | undefined;
   setBackupHosting(enabled: boolean): Promise<void>;
-  // Running tasks this member can stop, with when this machine started each (undefined if it did not).
+  // Tasks this member can cancel or stop, with the start time for local runs.
   stoppable(): Map<string, number | undefined>;
-  // Stops a worker and hands its task back; its worktree stays for a follow-up. Returns a short notice.
-  stopRun(taskId: string): Promise<string>;
+  // Hands a task back so its work can continue in a follow-up. Returns a short notice.
+  stopRun(taskId: string, messageId?: string, cancelQueued?: boolean): Promise<string>;
   stop(): Promise<void>;
 }
 
 const retryAfter = 60_000;
+const modelClaimRetry = 5_000;
 const heartbeatInterval = 10_000;
 const leaseDuration = 45_000;
 const outputLimit = 4 * 1024 * 1024;
@@ -120,10 +129,15 @@ async function usable(options: AgentRunnerOptions, profile: AgentProfile | undef
   }
 }
 
-async function remember(server: string, result: { agent: Agent; token: string }, runtime: Runtime) {
+async function remember(
+  server: string,
+  result: { agent: Agent; token: string },
+  runtime: Runtime,
+  provider?: WorkerSource,
+) {
   const profile = { agentId: result.agent.id, clanId: result.agent.clanId, server, token: result.token, runtime };
-  await saveAgentProfile(profile);
-  return { path: agentProfilePath(server, result.agent.id), profile, runtime };
+  await saveAgentProfile(profile, provider);
+  return { path: agentProfilePath(server, result.agent.id, provider), profile, runtime, provider };
 }
 
 // Reuse a saved connection, refresh one that lost its credential, or register the agent.
@@ -132,16 +146,17 @@ async function connect(
   agent: Listed | undefined,
   runtime: Runtime,
   register: () => Promise<{ agent: Agent; token: string }>,
+  provider?: WorkerSource,
 ): Promise<Connection> {
   const { api, server, clanId } = options;
   if (agent) {
-    const path = agentProfilePath(server, agent.id);
+    const path = agentProfilePath(server, agent.id, provider);
     const profile = await readAgentProfile(path).catch(() => undefined);
-    if (await usable(options, profile, agent)) return { path, profile: profile!, runtime };
+    if (await usable(options, profile, agent)) return { path, profile: profile!, runtime, provider };
     // A new token also reactivates an agent that was turned off.
-    return remember(server, await api.rotateAgentToken(clanId, agent.id), runtime);
+    return remember(server, await api.rotateAgentToken(clanId, agent.id), runtime, provider);
   }
-  return remember(server, await register(), runtime);
+  return remember(server, await register(), runtime, provider);
 }
 
 function handle(email: string) {
@@ -166,26 +181,39 @@ async function prepare(
   backupHosting: boolean,
 ) {
   const { api, clanId, server } = options;
-  const [{ agents }, installed, off] = await Promise.all([
+  const [{ agents }, installed, off, models] = await Promise.all([
     api.listAgents(clanId),
     (options.runtimes ?? installedRuntimes)(),
     readAgentsOff(),
+    readWorkerModels(server, clanId, user.id),
   ]);
-  if (!installed.length)
-    throw new Error('Install Claude Code or Codex to run agents. Make sure claude or codex is on PATH.');
   const on = installed.filter((runtime) => !off.includes(runtime));
   // Workers registered from this machine, by the runtime saved with their connection.
   const local: (Connection & { agent: Listed })[] = [];
   for (const agent of agents.filter(({ ownerId, role }) => ownerId === user.id && role === 'worker')) {
+    if (agent.supportedModels) {
+      const profiles = await Promise.all(
+        workerSources.map(async (provider) => {
+          const path = agentProfilePath(server, agent.id, provider);
+          const profile = await readAgentProfile(path).catch(() => undefined);
+          return profile?.clanId === clanId ? { agent, path, profile, runtime: 'codex' as const, provider } : undefined;
+        }),
+      );
+      const configured = profiles.find((profile) => profile !== undefined);
+      if (configured) {
+        local.push(configured);
+        continue;
+      }
+    }
     const path = agentProfilePath(server, agent.id);
     const profile = await readAgentProfile(path).catch(() => undefined);
-    if (profile && profile.clanId === clanId)
-      local.push({ agent, path, profile, runtime: profile.runtime ?? installed[0]! });
+    const runtime = profile?.runtime ?? orchestratorRuntime(installed, [], true);
+    if (profile?.clanId === clanId && runtime) local.push({ agent, path, profile, runtime });
   }
   const workers = new Map<string, Connection>();
   const name = handle(user.email);
   for (const runtime of runtimes) {
-    const own = local.filter((worker) => worker.runtime === runtime);
+    const own = local.filter((worker) => worker.runtime === runtime && !worker.provider);
     const active = own.filter(({ agent }) => agent.active !== false);
     if (!on.includes(runtime)) {
       for (const { agent } of active) await api.revokeAgent(clanId, agent.id);
@@ -201,6 +229,60 @@ async function prepare(
       workers.set(worker.profile.agentId, worker);
     }
   }
+  const workerProblems: string[] = [];
+  let retryWorkerModels = false;
+  async function syncWorkerModels(agent: Listed, desired: string[]) {
+    if (JSON.stringify(agent.supportedModels) === JSON.stringify(desired)) return true;
+    try {
+      await api.setAgentModels(clanId, agent.id, desired);
+      return true;
+    } catch (error) {
+      retryWorkerModels = true;
+      workerProblems.push(`${agent.name} model sync will retry · ${message(error)}`);
+      return false;
+    }
+  }
+  for (const provider of workerSources) {
+    const modelsForSource = models.filter(({ source }) => source === provider).map(({ id }) => id);
+    const own = local.filter((worker) => worker.provider === provider);
+    if (!modelsForSource.length && !own.length) continue;
+    const { label } = workerProviders[provider];
+    try {
+      const unavailable = installed.includes('codex') ? workerProviderProblem(provider) : 'Install Codex';
+      if (!modelsForSource.length || unavailable) {
+        for (const { agent, ...worker } of own.filter(({ agent }) => agent.active !== false)) {
+          // Withdraw new assignments while preserving the credential for follow-ups and saved publication.
+          workers.set(agent.id, { ...worker, models: [] });
+          await syncWorkerModels(agent, []);
+        }
+        if (modelsForSource.length) workerProblems.push(`${label} off · ${unavailable}`);
+        continue;
+      }
+      const existing = own.find(({ agent }) => agent.active !== false) ?? own[0];
+      if (existing) {
+        if (existing.agent.active !== false)
+          workers.set(existing.agent.id, {
+            ...existing,
+            models: modelsForSource.filter((model) => existing.agent.supportedModels?.includes(model)),
+          });
+        if (!(await syncWorkerModels(existing.agent, modelsForSource))) continue;
+      }
+      const base = name ? `${provider}-${name}` : provider;
+      const alias = agents.some((agent) => agent.alias === base) ? `${base}-${randomBytes(3).toString('hex')}` : base;
+      const worker = await connect(
+        options,
+        existing?.agent,
+        'codex',
+        () => api.registerAgent(clanId, `${label} (${name || user.email})`, 'worker', alias, modelsForSource),
+        provider,
+      );
+      workers.set(worker.profile.agentId, { ...worker, models: modelsForSource });
+    } catch (error) {
+      workerProblems.push(`${label} off · ${message(error)}`);
+    }
+  }
+  if (!installed.length && !workerProblems.length && !workers.size)
+    throw new Error('Install Claude Code or Codex to run agents. Make sure claude or codex is on PATH.');
   const backup = state.orchestration?.backup ?? false;
   const hosting = canHost(state, backupHosting);
   const runtime = orchestratorRuntime(installed, off, backup);
@@ -212,7 +294,7 @@ async function prepare(
       api.registerAgent(clanId, 'Orchestrator', 'orchestrator', alias),
     );
   }
-  return { workers, orchestrator, hosting, backup };
+  return { workers, orchestrator, hosting, backup, workerProblems, retryWorkerModels };
 }
 
 interface TaskWorkspace {
@@ -319,8 +401,9 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   const lifecycles = new Set<Promise<void>>();
   // Delegations already started, by message: a continued task arrives as a new message.
   const attempted = new Set<string>();
+  const modelClaims = new Map<string, number>();
   // Workers running on this machine, by task.
-  const workers = new Map<string, { since: number; child?: ChildProcess; stopped: boolean }>();
+  const workers = new Map<string, { messageId: string; since: number; child?: ChildProcess; stopped: boolean }>();
   const publicationRetry = new Map<string, number>();
   const publicationAbort = new AbortController();
   let connections: Awaited<ReturnType<typeof prepare>> | undefined;
@@ -373,11 +456,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     } = {},
   ) {
     const { model, commands, instructions, signal, updates, job } = launchOptions;
-    const log = await openLog(name, role, cwd);
-    if (stopped || job?.stopped || signal?.aborted) {
-      log.end();
-      return { ok: false, output: { tokens: 0 } };
-    }
+    const provider = connection.provider;
     const command = agentCommand(connection.runtime, connection.path, {
       project: cwd,
       role,
@@ -385,7 +464,13 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       commands,
       instructions,
       live: Boolean(updates),
+      provider,
     });
+    const log = await openLog(name, role, cwd);
+    if (stopped || job?.stopped || signal?.aborted) {
+      log.end();
+      return { ok: false, output: { tokens: 0 } };
+    }
     // Output goes to a log, never to the terminal running the chat.
     const child = spawn(command.command, command.args, { cwd, env: command.env, stdio: ['pipe', 'pipe', 'pipe'] });
     if (job) job.child = child;
@@ -401,6 +486,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           cwd,
           model,
           commands,
+          provider,
         });
         log.write(`\n--- exit ${result.ok ? 'completed' : (result.output.error ?? 'session failed')}\n`);
         return result;
@@ -678,8 +764,15 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   }
 
   function work(run: ChatRun, connection: Connection, commands: WorkerCommands, live: boolean) {
+    const choice = connection.provider && run.model ? workerModel(run.model) : undefined;
+    if (connection.provider && choice?.source !== connection.provider) return;
     attempted.add(run.messageId);
-    const job: { since: number; child?: ChildProcess; stopped: boolean } = { since: now(), stopped: false };
+    const retryingModelClaim = modelClaims.delete(run.messageId);
+    const job: { messageId: string; since: number; child?: ChildProcess; stopped: boolean } = {
+      messageId: run.messageId,
+      since: now(),
+      stopped: false,
+    };
     workers.set(run.taskId, job);
     const { clanId } = options;
     const api = agentClient(options, connection.profile);
@@ -691,8 +784,9 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         let finished = false;
         let pending: PendingPublication | undefined;
         try {
-          await api.transitionTask(clanId, run.taskId, 'claim');
+          await api.transitionTask(clanId, run.taskId, 'claim', run.messageId);
           claimed = true;
+          if (retryingModelClaim && problem?.startsWith(`${run.title} · `)) problem = undefined;
           const task = await api.task(clanId, run.taskId);
           const { path: cwd, source } = await taskWorkspace(options, run.taskId, task.repository);
           if (stopped || job.stopped) return;
@@ -703,7 +797,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             'worker',
             workerPrompt(run, task.description),
             {
-              model: run.model,
+              model: choice?.model ?? run.model,
               commands,
               updates: live ? (after, signal) => api.chatFollowups(clanId, run.taskId, after, signal) : undefined,
               job,
@@ -739,6 +833,15 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           else if (!ok && !stopped && !problem?.startsWith('Install'))
             problem = `${run.title} failed · ${output.error ?? `see ${join(configDirectory(), 'logs', `worker-${run.taskId}.log`)}`}`;
         } catch (error) {
+          if (
+            !claimed &&
+            error instanceof ApiError &&
+            error.status === 409 &&
+            ['MODEL_NOT_SUPPORTED', 'MODEL_NOT_ALLOWED'].includes(error.code)
+          ) {
+            attempted.delete(run.messageId);
+            modelClaims.set(run.messageId, now() + modelClaimRetry);
+          }
           if (!stopped) problem = `${run.title} · ${message(error)}`;
         } finally {
           // Work with a commit stays claimed through PR review. Releasing it would discard its assignment.
@@ -753,18 +856,28 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     );
   }
 
-  // Only workers this chat started: another window or a closed chat may still be running the others.
   function stoppable() {
     const result = new Map<string, number | undefined>();
+    for (const run of latest?.runs ?? [])
+      if (run.status === 'queued' && run.canCancel) result.set(run.taskId, undefined);
+    // Running tasks can only be stopped from the chat that started them.
     for (const [taskId, job] of workers) if (!job.stopped) result.set(taskId, job.since);
     return result;
   }
 
   // The task is released once the worker has exited, so nothing else can start in its worktree meanwhile.
-  async function stopRun(taskId: string) {
-    const title = latest?.runs.find((candidate) => candidate.taskId === taskId)?.title ?? 'Agent';
+  async function stopRun(taskId: string, messageId?: string, cancelQueued = false) {
+    const run = latest?.runs.find(
+      (candidate) => candidate.taskId === taskId && (!messageId || candidate.messageId === messageId),
+    );
+    const title = run?.title ?? 'Agent';
+    if (cancelQueued) {
+      if (run?.status !== 'queued' || !run.canCancel) return `${title} is no longer queued`;
+      await options.api.cancelQueuedChatRun(options.clanId, taskId, run.messageId);
+      return `${title} canceled · you can ask the orchestrator to continue it`;
+    }
     const job = workers.get(taskId);
-    if (!job) return `${title} is no longer running`;
+    if (!job || (messageId && job.messageId !== messageId)) return `${title} is no longer running`;
     if (!job.stopped) {
       job.stopped = true;
       const child = job.child;
@@ -788,8 +901,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       connections = undefined;
       preparedAt = -Infinity;
     }
-    if (!connections) {
-      if (preparing || now() - preparedAt < retryAfter) return;
+    if ((!connections || connections.retryWorkerModels) && !preparing && now() - preparedAt >= retryAfter) {
       preparing = true;
       preparedAt = now();
       const current = generation;
@@ -804,20 +916,22 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           if (stopped) return;
           // Choices changed while connecting: connect again with the new ones.
           if (current !== generation) return update(latest!);
+          if (!connections || problem?.startsWith('Worker refresh will retry')) problem = undefined;
+          preparedAt = now();
           connections = prepared;
           if (lease && !prepared.orchestrator) stopHosting();
-          problem = undefined;
           update(latest!);
         },
         (error: unknown) => {
           preparing = false;
           if (stopped) return;
           if (current !== generation) return update(latest!);
-          problem = `Agents off · ${message(error)}`;
+          preparedAt = now();
+          problem = `${connections ? 'Worker refresh will retry' : 'Agents off'} · ${message(error)}`;
         },
       );
-      return;
     }
+    if (!connections) return;
     if (connections.orchestrator) {
       const grant = followLease(connections.orchestrator);
       if (grant) orchestrate(state, grant);
@@ -832,7 +946,17 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         now() >= (publicationRetry.get(run.taskId) ?? -Infinity)
       )
         publish(run, connection);
-      if (run.status === 'queued' && workers.size < limit && !attempted.has(run.messageId) && !workers.has(run.taskId))
+      const modelAllowed = !state.settings.allowedModels || state.settings.allowedModels.includes(run.model ?? '');
+      const modelEnabled = !connection.provider || (run.model && connection.models?.includes(run.model));
+      if (
+        run.status === 'queued' &&
+        modelAllowed &&
+        modelEnabled &&
+        workers.size < limit &&
+        !attempted.has(run.messageId) &&
+        now() >= (modelClaims.get(run.messageId) ?? -Infinity) &&
+        !workers.has(run.taskId)
+      )
         work(run, connection, state.settings.commands, state.work !== undefined);
     }
   }
@@ -842,6 +966,16 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     if (!backupEnabled) return 'Backup nominated · Ctrl+S to enable';
     if (connections && !connections.orchestrator) return 'Enable an agent for backup hosting';
     return !lease || now() >= lease.expiresAt ? 'Backup host on standby' : 'Hosting as backup';
+  }
+
+  function reconnect() {
+    // Running workers keep their approved settings. New work uses the refreshed connections.
+    generation++;
+    connections = undefined;
+    preparedAt = -Infinity;
+    modelClaims.clear();
+    if (problem?.startsWith('Agents off')) problem = undefined;
+    if (latest) update(latest);
   }
 
   return {
@@ -856,6 +990,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           ...orchestration.status(),
           count ? `${count} agent${count === 1 ? '' : 's'} running` : '',
           leaseProblem ?? backupNotice(),
+          ...(connections?.workerProblems ?? []),
           problem ?? '',
         ]
           .filter(Boolean)
@@ -863,7 +998,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       );
     },
     async choices(userId) {
-      const [installed, off, models] = await Promise.all([
+      const [installed, off, models, providerModels] = await Promise.all([
         (options.runtimes ?? installedRuntimes)(),
         readAgentsOff(),
         Promise.all(
@@ -872,20 +1007,28 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
               [runtime, await readOrchestratorModel(options.server, options.clanId, userId, runtime)] as const,
           ),
         ),
+        readWorkerModels(options.server, options.clanId, userId),
       ]);
-      return { installed, off, orchestratorModels: Object.fromEntries(models) as Record<Runtime, string> };
+      return {
+        installed,
+        off,
+        orchestratorModels: Object.fromEntries(models) as Record<Runtime, string>,
+        workerModels:
+          installed.includes('codex') || providerModels.length
+            ? providerModels.map(({ id }) => id).join(', ')
+            : undefined,
+      };
     },
     setOrchestratorModel: (userId, runtime, model) =>
       saveOrchestratorModel(options.server, options.clanId, userId, runtime, model),
+    async setWorkerModels(userId, models) {
+      await saveWorkerModels(options.server, options.clanId, userId, models);
+      reconnect();
+    },
     async choose(off) {
       await saveAgentsOff(off);
       if (lease && latest?.orchestration?.backup && off.includes(lease.connection.runtime)) stopHosting();
-      // Running agents finish their tasks; the next update reconnects with the new choices.
-      generation++;
-      connections = undefined;
-      preparedAt = -Infinity;
-      if (problem?.startsWith('Agents off')) problem = undefined;
-      if (latest) update(latest);
+      reconnect();
     },
     backupHosting: () => (latest?.work ? backupEnabled : undefined),
     stoppable,

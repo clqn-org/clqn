@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { type Actor, ApiError, type ChatDecisionRequest, type ChatUsage, type SendChat } from '@clqn/shared';
+import {
+  type Actor,
+  ApiError,
+  type ChatDecisionRequest,
+  type ChatUsage,
+  requiresWorkerModelCapability,
+  type SendChat,
+} from '@clqn/shared';
 import { and, eq, isNotNull, lt, sql } from 'drizzle-orm';
 import { appendEvent, type WorkspaceDb } from '../lib/access.js';
 import { type ChatProposal, chatMembers, chatMessages, chats, chatTokenHours } from './chat.js';
@@ -111,18 +118,26 @@ async function getWorker(db: WorkspaceDb, clanId: string, id: string) {
     .select({
       id: agents.id,
       ownerId: agents.ownerId,
+      supportedModels: agents.supportedModels,
       active: sql<boolean>`exists (select 1 from ${credentials} where credentials.agent_id = agents.id)`,
     })
     .from(agents)
-    .where(and(eq(agents.clanId, clanId), eq(agents.id, id), eq(agents.role, 'worker')));
+    .where(and(eq(agents.clanId, clanId), eq(agents.id, id), eq(agents.role, 'worker')))
+    .for('share');
   if (!worker) throw missing('Worker');
   return worker;
 }
 
 // The share lock waits for, and then blocks, a concurrent edit of the owner's limits until commit.
-async function ownerSettings(db: WorkspaceDb, clanId: string, ownerId: string) {
+export async function ownerSettings(db: WorkspaceDb, clanId: string, ownerId: string) {
   const [owner] = await db.select().from(chatMembers).where(memberScope(clanId, ownerId)).for('share');
   return owner?.settings;
+}
+
+function supportsWorkerModel(supportedModels: string[] | null | undefined, model: string | null) {
+  return supportedModels == null
+    ? model === null || !requiresWorkerModelCapability(model)
+    : model !== null && supportedModels.includes(model);
 }
 
 async function admission(
@@ -132,6 +147,8 @@ async function admission(
   proposal: ChatProposal,
 ) {
   if (!worker.active) return 'The worker no longer has an active credential';
+  if (!supportsWorkerModel(worker.supportedModels, proposal.model ?? null))
+    return 'This delegation’s model is no longer supported by the worker';
   const settings = await ownerSettings(db, clanId, worker.ownerId);
   if (!settings) return 'The worker owner must join the chat first';
   const models = settings.allowedModels ?? null;
@@ -287,8 +304,16 @@ export async function decideChat(
     if (!worker.active) throw conflict('Choose a worker with an active credential');
     const owner = await ownerSettings(db, clanId, worker.ownerId);
     const models = owner?.allowedModels ?? null;
-    const model = body.model ?? models?.[0] ?? null;
-    if (models && !models.includes(model!))
+    const supported = worker.supportedModels;
+    const available = (supported ?? models)?.find(
+      (model) => supportsWorkerModel(supported, model) && (!models || models.includes(model)),
+    );
+    const model = body.model ?? available ?? null;
+    if (supported?.length === 0)
+      throw new ApiError(409, 'MODEL_NOT_SUPPORTED', 'The selected worker has no enabled models');
+    if (model ? !supportsWorkerModel(supported, model) : supported === null && models !== null)
+      throw new ApiError(409, 'MODEL_NOT_SUPPORTED', 'The selected worker does not support this model');
+    if (models && !models.includes(model ?? ''))
       throw new ApiError(
         409,
         'MODEL_NOT_ALLOWED',
@@ -393,6 +418,45 @@ export async function approveChat(db: WorkspaceDb, actor: Actor, clanId: string,
   return chatAcknowledged;
 }
 
+export async function cancelQueuedChatRun(
+  db: WorkspaceDb,
+  actor: Actor,
+  clanId: string,
+  taskId: string,
+  messageId: string,
+) {
+  const [run] = await db
+    .select({
+      messageId: chatMessages.id,
+      messageStatus: chatMessages.status,
+      workerId: agents.id,
+      ownerId: agents.ownerId,
+      assigned: tasks.assignedAgentId,
+      status: tasks.status,
+      repository: tasks.repository,
+    })
+    .from(tasks)
+    .innerJoin(chatMessages, and(eq(chatMessages.taskId, tasks.id), messageScope(clanId)))
+    .innerJoin(agents, and(eq(agents.id, chatMessages.workerId), eq(agents.clanId, clanId)))
+    .where(and(eq(tasks.clanId, clanId), eq(tasks.id, taskId)))
+    .for('update', { of: tasks });
+  if (!run) throw missing('Chat task');
+  if (run.ownerId !== actor.id)
+    throw new ApiError(403, 'FORBIDDEN', 'Only the worker owner can cancel this queued run');
+  if (
+    run.messageId !== messageId ||
+    run.messageStatus !== 'handled' ||
+    run.status !== 'open' ||
+    run.repository?.state === 'merged' ||
+    (run.assigned !== null && run.assigned !== run.workerId)
+  )
+    throw conflict('This run is no longer queued');
+  if (run.assigned === null) return chatAcknowledged;
+  await db.update(tasks).set({ assignedAgentId: null, updatedAt: sql`now()` }).where(eq(tasks.id, taskId));
+  await appendEvent(db, { clanId, actorId: actor.id, type: 'task.released', resourceId: taskId });
+  return chatAcknowledged;
+}
+
 export async function reportChat(db: WorkspaceDb, actor: Actor, clanId: string, taskId: string, usage: ChatUsage) {
   if (!actor.agentId) throw new ApiError(403, 'FORBIDDEN', 'The assigned worker credential is required');
   const [row] = await db
@@ -433,6 +497,35 @@ export async function reportChat(db: WorkspaceDb, actor: Actor, clanId: string, 
     });
   }
   return chatAcknowledged;
+}
+
+export async function requireChatClaim(
+  db: WorkspaceDb,
+  taskId: string,
+  messageId: string | undefined,
+  supportedModels: string[] | null | undefined,
+  allowedModels: string[] | null | undefined,
+) {
+  const [row] = await db
+    .select({ id: chatMessages.id, proposal: chatMessages.proposal })
+    .from(chatMessages)
+    .where(eq(chatMessages.taskId, taskId));
+  if (messageId !== undefined && row?.id !== messageId)
+    throw conflict('This delegation is no longer the current approval');
+  if (!row) return;
+  // Released CLIs omit the approval ID. A first native delegation has its own task ID, which is never reused
+  // without a continuation proposal. Configured workers and continuations both require the newer CLI.
+  if (messageId === undefined && (row.proposal?.taskId || supportedModels != null))
+    throw conflict('Update clqn to claim this delegation with its approval message ID');
+  const model = row.proposal?.model ?? null;
+  if (!supportsWorkerModel(supportedModels, model))
+    throw new ApiError(409, 'MODEL_NOT_SUPPORTED', 'This task’s approved model is no longer supported by its worker');
+  if (allowedModels && !allowedModels.includes(model ?? ''))
+    throw new ApiError(
+      409,
+      'MODEL_NOT_ALLOWED',
+      'This task’s approved model is no longer allowed by the worker’s owner',
+    );
 }
 
 export async function isChatTask(db: WorkspaceDb, taskId: string) {

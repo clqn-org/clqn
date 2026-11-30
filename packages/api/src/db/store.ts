@@ -28,8 +28,10 @@ export interface WorkspaceStore {
     name: string,
     role?: Agent['role'],
     alias?: string,
+    supportedModels?: string[],
   ): Promise<{ agent: Agent; token: string }>;
   setAgentAlias(actor: Actor, clanId: string, reference: string, alias: string): Promise<Agent>;
+  setAgentModels(actor: Actor, clanId: string, reference: string, supportedModels: string[]): Promise<Agent>;
   resetAgentCredentials(
     actor: Actor,
     clanId: string,
@@ -95,7 +97,7 @@ export function createStore(url: string, poolSize = 10) {
       }
       return actor;
     },
-    async registerAgent(actor, clanId, name, role = 'worker', alias) {
+    async registerAgent(actor, clanId, name, role = 'worker', alias, supportedModels) {
       requirePersonal(actor);
       const token = `clqn_${randomBytes(32).toString('base64url')}`;
       try {
@@ -109,7 +111,7 @@ export function createStore(url: string, poolSize = 10) {
           }
           const [agent] = await tx
             .insert(schema.agents)
-            .values({ clanId, ownerId: actor.id, name, role, alias })
+            .values({ clanId, ownerId: actor.id, name, role, alias, supportedModels })
             .returning();
           if (!agent) throw new Error('Agent creation returned no row');
           // Count after inserting, under the clan lock, so concurrent registrations cannot exceed the cap.
@@ -157,6 +159,28 @@ export function createStore(url: string, poolSize = 10) {
           return agentView(updated!);
         })
         .catch(rethrowAliasConflict);
+    },
+    async setAgentModels(actor, clanId, reference, supportedModels) {
+      requirePersonal(actor);
+      return db.transaction(async (tx) => {
+        await requireClan(tx, actor, clanId, 'share');
+        const [agent] = await tx
+          .select()
+          .from(schema.agents)
+          .where(resourceFilter(schema.agents, clanId, reference))
+          .for('update');
+        if (!agent) throw new ApiError(404, 'NOT_FOUND', 'Agent not found');
+        if (agent.ownerId !== actor.id)
+          throw new ApiError(403, 'FORBIDDEN', 'Only the registered owner can set an agent’s models');
+        if (agent.role !== 'worker')
+          throw new ApiError(400, 'INVALID_REQUEST', 'Only workers can advertise supported models');
+        const [updated] = await tx
+          .update(schema.agents)
+          .set({ supportedModels })
+          .where(eq(schema.agents.id, agent.id))
+          .returning();
+        return agentView(updated!);
+      });
     },
     async resetAgentCredentials(actor, clanId, reference, reissue) {
       requirePersonal(actor);

@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { agentCommand } from '../src/agent-session.js';
+import { workerProviderId } from '../src/worker-providers.js';
 import { runWorkerSession } from '../src/worker-session.js';
 
 class Worker extends EventEmitter {
@@ -188,4 +189,37 @@ test('isolated model commands use low effort without exposing the clqn profile',
     assert.ok(args.every((arg) => !arg.includes('mcp_servers.clqn')));
     assert.equal(env.CLQN_AGENT_PROFILE, undefined);
   }
+});
+
+test('an OpenRouter worker refuses to start a turn if Codex selects another provider', async () => {
+  const worker = new Worker();
+  const model = 'deepseek/deepseek-test';
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'codex',
+    provider: 'openrouter',
+    model,
+    prompt: 'Run the task',
+    log: worker.log,
+    updates: async () => ({ messages: [], next: 0 }),
+  });
+  worker.event({ id: (await worker.received(0)).id, result: {} });
+  worker.event({ id: (await worker.received(2)).id, result: { config: {} } });
+  const start = await worker.received(3);
+  assert.equal((start.params as { modelProvider: string }).modelProvider, workerProviderId('openrouter'));
+  worker.event({
+    id: start.id,
+    result: {
+      thread: { id: 'thread' },
+      model,
+      modelProvider: 'openai',
+      approvalPolicy: 'never',
+      sandbox: { type: 'workspaceWrite', networkAccess: false },
+    },
+  });
+  assert.deepEqual(await result, {
+    ok: false,
+    output: { tokens: 0, error: 'Codex did not apply the approved worker settings' },
+  });
+  assert.equal(worker.input.length, 4);
 });

@@ -173,8 +173,11 @@ test('PostgreSQL: shared chat, held work, owner approvals, and competing delegat
   const winner = run.messageId === answer.id ? worker : secondWorker;
   assert.equal(run.workerId, winner.agent.id);
   const otherWorker = winner === worker ? secondWorker : worker;
-  assert.equal((await request(otherWorker.token, `/tasks/${run.taskId}/claim`, {})).status, 409);
-  assert.equal((await request(winner.token, `/tasks/${run.taskId}/claim`, {})).status, 200);
+  assert.equal(
+    (await request(otherWorker.token, `/tasks/${run.taskId}/claim`, { messageId: run.messageId })).status,
+    409,
+  );
+  assert.equal((await request(winner.token, `/tasks/${run.taskId}/claim`, { messageId: run.messageId })).status, 200);
   assert.equal((await state(member.token)).running, 1);
   const usage = `/tasks/${run.taskId}/usage`;
   assert.equal((await chat(otherWorker.token, usage, { tokens: 20 })).status, 403);
@@ -229,7 +232,7 @@ test('PostgreSQL: shared chat, held work, owner approvals, and competing delegat
     (await decision(changed, { action: 'clarify', text: 'Which scope should we use?', hold: fits.id })).status,
     200,
   );
-  assert.equal((await request(worker.token, `/tasks/${queuedTask}/claim`, {})).status, 409);
+  assert.equal((await request(worker.token, `/tasks/${queuedTask}/claim`, { messageId: fits.id })).status, 409);
   assert.deepEqual((await state(member.token)).usage, { tokens: 20, reserved: 0, agents: 0 });
   assert.equal((await approve(member.token, tooLarge, false)).status, 200);
 
@@ -277,11 +280,11 @@ test('PostgreSQL: shared chat, held work, owner approvals, and competing delegat
 
   assert.equal((await models(null)).status, 200);
   const anyModel = await send(member.token, 'Any model works');
-  assert.equal((await modelTask(anyModel, worker.agent.id, 'vendor/new-model')).status, 200);
+  assert.equal((await modelTask(anyModel, worker.agent.id, 'new-native-model')).status, 200);
   const defaultModel = await send(member.token, 'No model chosen');
   assert.equal((await modelTask(defaultModel, worker.agent.id)).status, 200);
   assert.deepEqual(ours((await state(member.token)).approvals, [anyModel.id, defaultModel.id]), [
-    [anyModel.id, 'vendor/new-model'],
+    [anyModel.id, 'new-native-model'],
     [defaultModel.id, null],
   ]);
 });

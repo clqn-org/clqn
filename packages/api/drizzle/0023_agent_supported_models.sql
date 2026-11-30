@@ -1,0 +1,2 @@
+ALTER TABLE "agents" ADD COLUMN "supported_models" text[];--> statement-breakpoint
+ALTER TABLE "agents" ADD CONSTRAINT "agents_supported_models_workers" CHECK ("agents"."supported_models" IS NULL OR ("agents"."role" = 'worker' AND cardinality("agents"."supported_models") <= 16));

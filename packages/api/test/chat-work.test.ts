@@ -151,7 +151,7 @@ test('PostgreSQL: independent chat work, clarification, and follow-ups to the ac
   const run = (await state()).runs[0]!;
   const updatesPath = `/tasks/${run.taskId}/followups`;
   assert.equal((await chat(worker.token, updatesPath)).status, 403);
-  assert.equal((await request(worker.token, `/tasks/${run.taskId}/claim`, {})).status, 200);
+  assert.equal((await request(worker.token, `/tasks/${run.taskId}/claim`, { messageId: run.messageId })).status, 200);
   assert.equal((await chat(member.token, updatesPath)).status, 403);
   assert.equal((await chat(otherWorker.token, updatesPath)).status, 403);
   assert.equal((await request(worker.token, `/chat${updatesPath}`, undefined, otherClan.id)).status, 404);
@@ -225,7 +225,7 @@ test('PostgreSQL: independent chat work, clarification, and follow-ups to the ac
   const continued = (await state()).runs.find(({ taskId }) => taskId === run.taskId);
   assert.equal(continued?.messageId, continuation.id);
   assert.equal(continued?.workerId, worker.agent.id);
-  assert.equal((await request(worker.token, `/tasks/${run.taskId}/claim`, {})).status, 200);
+  assert.equal((await request(worker.token, `/tasks/${run.taskId}/claim`, { messageId: continuation.id })).status, 200);
   const afterContinuation = await updates(0);
   assert.deepEqual(
     afterContinuation.messages.map(({ id }) => id),
@@ -244,7 +244,10 @@ test('PostgreSQL: independent chat work, clarification, and follow-ups to the ac
   assert.equal((await decide(legacy.id, legacyDecision)).status, 200);
   assert.equal((await chat(member.token, `/messages/${legacy.id}/approval`, { approve: true })).status, 200);
   const legacyRun = (await state()).runs.find(({ messageId }) => messageId === legacy.id)!;
-  assert.equal((await request(otherWorker.token, `/tasks/${legacyRun.taskId}/claim`, {})).status, 200);
+  assert.equal(
+    (await request(otherWorker.token, `/tasks/${legacyRun.taskId}/claim`, { messageId: legacy.id })).status,
+    200,
+  );
   const legacyUpdate = await send('For export support, use JSON.');
   const legacyRoute = await inbox();
   assert.equal(legacyRoute.work?.find(({ id }) => id === legacy.id)?.status, 'running');

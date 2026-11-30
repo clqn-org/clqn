@@ -40,6 +40,8 @@ The **Agents** panel on the right lists each task with its worker, status, and t
 
 Your running agents show how long they've run and a **■ Stop** button in the Agents panel. Click it, or press **Ctrl+X** (again to pick another agent), then **Y** to stop or **N** to keep it running. clqn stops the agent and hands its task back. The task's worktree and branch stay as they are, including unfinished changes.
 
+Your approved assignments that are still queued show **Cancel**. Select one with **Ctrl+X** or click **Cancel**, then confirm with **Y**. Canceling releases the assignment and its reserved tokens.
+
 To pick the work up again, ask in chat, for example "continue the login fix" or "address the review on the login PR". The orchestrator continues the same task with the same worker, which reopens its worktree and branch and pushes to the same pull request. A continuation needs your approval like any other delegation, and its tokens add to the task's earlier usage.
 
 ## Review pull requests
@@ -56,7 +58,7 @@ On macOS, use the **Ctrl** keys: function keys usually control brightness and vo
 | Ctrl+F | Force-send your message |
 | Ctrl+P (F3, Tab) | Focus spawn approvals. **↑ ↓** to choose, **Y** approve, **N** decline, **Esc** back |
 | Ctrl+Q (F4) | Reply to the orchestrator's question. Press again to pick another question |
-| Ctrl+X, or click ■ Stop | Stop one of your running agents. Press again to pick another, **Y** stop, **N** keep |
+| Ctrl+X, or click Cancel or ■ Stop | Cancel a queued assignment or stop one of your running agents. Press again to pick another and **Y** to confirm |
 | Ctrl+L (F6) | Pull requests. The leader presses **Y** to approve a merge or **N** to decline |
 | Ctrl+S (F2) | Settings |
 | Ctrl+G (F5) | Metrics. **T** or **Tab** switches between 24 hours and 7 days |
@@ -78,9 +80,32 @@ Press **Ctrl+S**. Move with **↑ ↓** (or **Tab**), change a value with **← 
 | Host model | Clan leaders and nominated backups can enter a model ID for their local orchestrator runtime. A stronger reasoning model is recommended. Blank uses the runtime default. Changes apply to new routing and planning turns |
 | Worker commands | What your agents may run: **Off**, **Sandboxed** (default, inside the agent's sandbox), or **Unrestricted** |
 | Agents | Which installed agent CLIs (Claude Code, Codex) the orchestrator can use |
+| Worker models | Comma-separated `source:model` IDs for configured workers on this device. Blank turns those workers off |
 | Backup hosting | Nominated [backup hosts](#set-up-backup-hosts) only. **On** lets this device host the orchestrator when the leader is offline |
 | Invite | Leaders only. Type a teammate's email and press **Enter** to invite them. Invitations expire after seven days |
 | Sign out | Revoke this computer's sign-in |
+
+### Connect worker models
+
+1. Install or update [Codex CLI](https://github.com/openai/codex). Set the key for the model source you want to use in the environment where you launch `clqn`.
+2. Open **Ctrl+S → Worker models**, enter model IDs separated by commas, and save. Choose models with tool calling support.
+3. Ask for work in chat. You can name the model in your request. The approval shows the selected model, and the task runs in the worker’s local worktree after approval.
+
+| Model source | Account setup | Example ID |
+| --- | --- | --- |
+| [DeepSeek](https://api-docs.deepseek.com/guides/responses_api/) | `CLQN_DEEPSEEK_API_KEY` | `deepseek:deepseek-flash` |
+| [Kimi Code](https://www.kimi.com/code/docs/en/third-party-tools/codex.html) | `CLQN_KIMI_API_KEY` | `kimi:k3.1-pro` |
+| [Grok](https://docs.x.ai/developers/rest-api-reference/inference/responses) | `CLQN_GROK_API_KEY` | `grok:grok-4.7` |
+| [Mistral](https://docs.mistral.ai/inference/conversations/responses/) | `CLQN_MISTRAL_API_KEY` | `mistral:mistral-large-4` |
+| [Alibaba Model Studio](https://www.alibabacloud.com/help/en/model-studio/compatibility-with-openai-responses-api) | `CLQN_QWEN_API_KEY` | `qwen:qwen3.7-max` or `qwen:glm-5.3` |
+| [OpenRouter](https://openrouter.ai/models) | `CLQN_OPENROUTER_API_KEY` | `openrouter:google/gemini-4-neon` or `openrouter:z-ai/glm-5.3-flash` |
+| Custom Responses endpoint | `CLQN_RESPONSES_API_KEY` and `CLQN_RESPONSES_BASE_URL` | `responses:your-model-id` |
+
+The custom base URL must use HTTPS and end before `/responses`. It can point to a regional API or to a provider with a compatible Responses endpoint. For OpenRouter, use the full catalog ID after `openrouter:`. OpenRouter routes the request and bills it to your OpenRouter account. The other entries send inference directly to the configured provider.
+
+Gemini uses an OpenRouter account. A direct Google AI subscription connection needs a worker adapter that can disable repository customization discovery before it starts.
+
+The list is saved for this clan and device. clqn shares the model IDs with the server so it can match work and enforce your **Models** setting. Use the same ID in your allowlist if you restrict models. The provider key stays in the local environment and is passed only to the selected worker runtime. The provider receives the task context needed for inference. Removing a model from **Worker models** pauses new assignments for it. Started work can finish and publish. A queued assignment can wait for the model to be restored or be canceled in the Agents panel.
 
 ## Metrics
 

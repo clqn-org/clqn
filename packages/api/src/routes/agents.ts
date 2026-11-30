@@ -1,4 +1,4 @@
-import { type Actor, ApiError, registerAgentSchema, setAliasSchema } from '@clqn/shared';
+import { type Actor, ApiError, registerAgentSchema, setAgentModelsSchema, setAliasSchema } from '@clqn/shared';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
@@ -17,19 +17,34 @@ export function createAgentRoutes(store: WorkspaceStore) {
     const parsed = registerAgentSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success)
       return c.json(
-        { error: { code: 'INVALID_REQUEST', message: 'Provide a valid agent name, role and optional alias' } },
+        {
+          error: {
+            code: 'INVALID_REQUEST',
+            message: 'Provide a valid agent name, role, optional alias and worker models',
+          },
+        },
         400,
       );
-    return c.json(
-      await store.registerAgent(c.get('user'), id.data, parsed.data.name, parsed.data.role, parsed.data.alias),
-      201,
-    );
+    const { name, role, alias, supportedModels } = parsed.data;
+    return c.json(await store.registerAgent(c.get('user'), id.data, name, role, alias, supportedModels), 201);
   });
   app.post('/clans/:clanId/agents/:agentId/alias', smallBody, async (c) => {
     const parsed = setAliasSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw new ApiError(400, 'INVALID_REQUEST', 'Provide a valid agent alias');
     return c.json(
       await store.setAgentAlias(c.get('user'), c.req.param('clanId'), c.req.param('agentId'), parsed.data.alias),
+    );
+  });
+  app.post('/clans/:clanId/agents/:agentId/models', smallBody, async (c) => {
+    const parsed = setAgentModelsSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, 'INVALID_REQUEST', 'Provide a list of distinct supported model IDs');
+    return c.json(
+      await store.setAgentModels(
+        c.get('user'),
+        c.req.param('clanId'),
+        c.req.param('agentId'),
+        parsed.data.supportedModels,
+      ),
     );
   });
   for (const action of ['revoke', 'token'] as const) {

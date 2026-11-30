@@ -4,6 +4,8 @@ import { createInterface } from 'node:readline';
 import type { Writable } from 'node:stream';
 import { ApiError, type ChatFollowups, type WorkerCommands } from '@clqn/shared';
 import { agentOutput, codexSandbox, type Runtime } from './agent-session.js';
+import type { WorkerSource } from './worker-models.js';
+import { workerProviderId } from './worker-providers.js';
 
 type Json = Record<string, unknown>;
 type Output = ReturnType<typeof agentOutput>;
@@ -20,6 +22,7 @@ interface WorkerSessionOptions {
   cwd?: string | undefined;
   commands?: WorkerCommands | undefined;
   model?: string | null | undefined;
+  provider?: WorkerSource | undefined;
   pollInterval?: number | undefined;
 }
 
@@ -113,7 +116,8 @@ interface Rpc {
 }
 
 function codexSession(options: WorkerSessionOptions, write: Write, idle: () => void, fail: Failure): RuntimeSession {
-  const { cwd, model, commands = 'sandboxed' } = options;
+  const { cwd, model, provider, commands = 'sandboxed' } = options;
+  const modelProvider = provider ? workerProviderId(provider) : undefined;
   const output: Output = { tokens: 0 };
   const requests = new Map<number, Rpc>();
   const { mode: sandbox, policy } = codexSandbox[commands];
@@ -163,9 +167,21 @@ function codexSession(options: WorkerSessionOptions, write: Write, idle: () => v
     const current = await request('config/read', { cwd });
     const names = Object.keys(object(object(current.config).mcp_servers)).filter((name) => name !== 'clqn');
     const config = { mcp_servers: Object.fromEntries(names.map((name) => [name, { enabled: false }])) };
-    const result = await request('thread/start', { cwd, model, approvalPolicy: 'never', sandbox, config });
+    const result = await request('thread/start', {
+      cwd,
+      model,
+      ...(modelProvider ? { modelProvider } : {}),
+      approvalPolicy: 'never',
+      sandbox,
+      config,
+    });
     const approved = object(result.sandbox);
-    if (approved.type !== policy || result.approvalPolicy !== 'never' || (model && result.model !== model))
+    if (
+      approved.type !== policy ||
+      result.approvalPolicy !== 'never' ||
+      (model && result.model !== model) ||
+      (modelProvider && result.modelProvider !== modelProvider)
+    )
       throw new Error('Codex did not apply the approved worker settings');
     if (commands !== 'unrestricted' && approved.networkAccess !== false)
       throw new Error('Codex did not apply the approved worker network settings');

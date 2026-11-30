@@ -6,6 +6,7 @@ import {
   type ChatMessage,
   type ChatMetrics,
   type ChatMetricsWindow,
+  type ChatRun,
   type ChatSettings,
   type ChatState,
   type ClqnClient,
@@ -32,12 +33,14 @@ import {
   settingsLines,
   threaded,
   transcriptColumns,
+  workerModelsField,
 } from './chat-view.js';
 import { type LandingFrame, type LandingView, openLinkAt } from './landing.js';
 import { metricsFrame } from './metrics-view.js';
 import { chatMerger, chatPullRequests, pullRequestKey, pullRequestsFrame } from './pull-requests.js';
 import { leftoverNotice } from './setup.js';
 import { mouseReportReader, terminalSizeNotice, terminalText } from './terminal.js';
+import { parseWorkerModels, type WorkerModel } from './worker-models.js';
 
 const ctrlShortcuts: Record<string, string> = { s: 'f2', p: 'f3', q: 'f4', g: 'f5', l: 'f6' };
 const help = (error: unknown) => (error instanceof Error ? error.message : 'Request failed');
@@ -89,11 +92,12 @@ export interface ChatAgents {
   choices(userId: string): Promise<AgentChoices>;
   choose(off: Runtime[]): Promise<void>;
   setOrchestratorModel(userId: string, runtime: Runtime, model: string): Promise<void>;
+  setWorkerModels(userId: string, models: WorkerModel[]): Promise<void>;
   backupHosting(): boolean | undefined;
   setBackupHosting(enabled: boolean): Promise<void>;
-  // Running tasks this member can stop, with when this machine started each.
+  // Queued tasks this member can cancel, and local running tasks they can stop.
   stoppable?(): Map<string, number | undefined>;
-  stopRun?(taskId: string): Promise<string>;
+  stopRun?(taskId: string, messageId?: string, cancelQueued?: boolean): Promise<string>;
 }
 
 // Step through every on/off combination of the installed agents, all on first.
@@ -154,7 +158,7 @@ export async function runChat(
   let metrics: { window: ChatMetricsWindow; data?: ChatMetrics; at: number } | undefined;
   let reviews: { selected?: string } | undefined;
   // The running task whose stop waits for y/n, and where the sidebar's Stop labels were last drawn.
-  let stopping: string | undefined;
+  let stopping: ChatRun | undefined;
   let stopTargets: StopTarget[] = [];
   const outbox: SendChat[] = [];
   const controller = new AbortController();
@@ -173,24 +177,24 @@ export async function runChat(
         (stop) => stop.row === row - 1 && column - 1 >= stop.column && column - 1 < stop.column + stop.width,
       );
       if (!target) return;
-      stopping = target.taskId;
+      stopping = stoppableTasks().find(({ taskId }) => taskId === target.taskId);
       approvalFocused = false;
       draw();
     },
   );
 
-  // This member's running tasks that can be stopped, in sidebar order.
+  // This member's actionable tasks, in sidebar order.
   function stoppableTasks() {
     const stoppable = agents?.stoppable?.();
-    return (state?.runs ?? [])
-      .filter((run) => run.status === 'running' && stoppable?.has(run.taskId))
-      .map(({ taskId }) => taskId);
+    return (state?.runs ?? []).filter(
+      (run) => (run.status === 'running' || (run.status === 'queued' && run.canCancel)) && stoppable?.has(run.taskId),
+    );
   }
 
-  async function halt(taskId: string) {
+  async function halt({ taskId, messageId, status }: ChatRun) {
     if (!agents?.stopRun) return;
     try {
-      notice = await agents.stopRun(taskId);
+      notice = await agents.stopRun(taskId, messageId, status === 'queued');
     } catch (error) {
       notice = help(error);
     } finally {
@@ -229,7 +233,11 @@ export async function runChat(
     const host = orchestration ? (orchestration.activeHost ?? undefined) : session?.host;
     const pullRequests = chatPullRequests(state);
     const stoppable = agents?.stoppable?.();
-    if (stopping && !stoppableTasks().includes(stopping)) stopping = undefined;
+    if (
+      stopping &&
+      !stoppableTasks().some(({ messageId, status }) => messageId === stopping?.messageId && status === stopping.status)
+    )
+      stopping = undefined;
     const background = [
       agents?.status(),
       orchestration && !host && state?.queued ? 'Orchestrator offline · messages saved' : undefined,
@@ -272,7 +280,7 @@ export async function runChat(
       hasPullRequests: pullRequests.length > 0,
       reply,
       stoppable,
-      stopping,
+      stopping: stopping?.taskId,
       now: Date.now(),
       notice:
         notice ??
@@ -428,6 +436,10 @@ export async function runChat(
         allowedModels: models(modelText),
       };
       const chosen = setup.agents;
+      const workerModels =
+        chosen?.workerModels !== undefined && chosen.workerModels !== saved?.workerModels
+          ? parseWorkerModels(chosen.workerModels)
+          : undefined;
       if (chosen && agents && saved) {
         for (const runtime of runtimes) {
           const model = chosen.orchestratorModels[runtime];
@@ -440,6 +452,7 @@ export async function runChat(
         setup.originalPlannerLimit = plannerLimit;
       }
       if (chosen && agents) {
+        if (workerModels) await agents.setWorkerModels(actor.id, workerModels);
         if (chosen.off.join() !== saved?.off.join()) await agents.choose(chosen.off);
         saved = chosen;
       }
@@ -602,6 +615,7 @@ export async function runChat(
       setup.deleteText !== undefined,
       setup.plannerText !== undefined,
       runtime !== undefined,
+      setup.agents?.workerModels !== undefined,
     );
     if (key.name === 'escape') {
       if (!state) {
@@ -649,6 +663,14 @@ export async function runChat(
         setup.field = fields[(fields.indexOf(setup.field) + 1) % fields.length]!;
         replaceField = true;
       }
+    } else if (setup.field === workerModelsField && setup.agents?.workerModels !== undefined) {
+      let models = setup.agents.workerModels;
+      if (key.name === 'backspace') models = models.slice(0, -1);
+      else if (text && /^[^\x00-\x1f\x7f-\x9f]+$/.test(text) && !key.ctrl && !key.meta)
+        models = ((replaceField ? '' : models) + text).slice(0, 3300);
+      else return;
+      setup.agents = { ...setup.agents, workerModels: models };
+      replaceField = false;
     } else if (setup.field === orchestratorModelField && runtime && setup.agents) {
       const choices = setup.agents;
       let model = choices.orchestratorModels[runtime];
@@ -708,10 +730,10 @@ export async function runChat(
       approvalFocused = false;
     } else if (key.ctrl && key.name === 'x') {
       const tasks = stoppableTasks();
-      if (!tasks.length) notice = 'None of your agents are running';
+      if (!tasks.length) notice = 'None of your tasks are queued or running';
       else {
-        // Each press moves to the next running agent.
-        stopping = tasks[(tasks.indexOf(stopping ?? '') + 1) % tasks.length];
+        const index = tasks.findIndex(({ messageId }) => messageId === stopping?.messageId);
+        stopping = tasks[(index + 1) % tasks.length];
         approvalFocused = false;
       }
     } else if (stopping) {
@@ -804,7 +826,8 @@ export async function runChat(
         else if (setup?.inviteText !== undefined && setup.field === 6) {
           setup.inviteText = ((replaceField ? '' : setup.inviteText) + plain(paste).trim()).slice(0, 254);
           replaceField = false;
-        } else if (setup?.field === orchestratorModelField) setupKey(paste.trim(), {});
+        } else if (setup?.field === orchestratorModelField || setup?.field === workerModelsField)
+          setupKey(paste.trim(), {});
         paste = undefined;
         draw();
       } else if (paste.length < 4000) {

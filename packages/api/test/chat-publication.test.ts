@@ -41,15 +41,15 @@ test('PostgreSQL: a chat claimant publishes a linked branch and the leader appro
       estimatedTokens: 12,
     });
     assert.deepEqual(await response.json(), { status: 'handled', blocker: null });
-    return (await state()).runs.find(({ messageId }) => messageId === id)!.taskId;
+    return (await state()).runs.find(({ messageId }) => messageId === id)!;
   }
-  const id = await delegate('Ship the fix');
+  const { taskId: id, messageId } = await delegate('Ship the fix');
   const task = `/tasks/${id}`;
   const bind = (token: string, body: object) => request(token, `${task}/chat-repository`, body);
   const branch = `clqn/task-${id}`;
   const repository = { slug, branch, baseBranch: 'trunk', baseSha: 'a'.repeat(40) };
   assert.equal((await bind(worker.token, repository)).status, 409);
-  assert.equal((await request(worker.token, `${task}/claim`, {})).status, 200);
+  assert.equal((await request(worker.token, `${task}/claim`, { messageId })).status, 200);
   assert.equal((await bind(member.token, repository)).status, 409);
   assert.equal((await bind(worker.token, { ...repository, slug: 'example/unlinked' })).status, 409);
   assert.equal((await bind(worker.token, { ...repository, branch: 'work/other' })).status, 400);
@@ -60,7 +60,7 @@ test('PostgreSQL: a chat claimant publishes a linked branch and the leader appro
   );
   assert.equal((await state()).runs[0]?.repository?.state, 'pending');
   assert.deepEqual((await state()).usage, { agents: 0, tokens: 0, reserved: 12 });
-  const nextTaskId = await delegate('Next assigned work');
+  const { taskId: nextTaskId, messageId: nextMessageId } = await delegate('Next assigned work');
   const prNumber = 42;
   const prUrl = `https://github.com/${slug}/pull/${prNumber}`;
   const publish = (headSha: string, expectedHeadSha: string | null) =>
@@ -138,7 +138,7 @@ test('PostgreSQL: a chat claimant publishes a linked branch and the leader appro
 
   // Removing the binding invalidates the pending review even if the leader already loaded the PR page.
   const next = `/tasks/${nextTaskId}`;
-  assert.equal((await request(worker.token, `${next}/claim`, {})).status, 200);
+  assert.equal((await request(worker.token, `${next}/claim`, { messageId: nextMessageId })).status, 200);
   assert.equal(
     (await request(worker.token, `${next}/chat-repository`, { ...repository, branch: `clqn/task-${nextTaskId}` }))
       .status,
