@@ -929,12 +929,15 @@ test('a report still in flight never stops a worker on a total that may already 
 });
 
 test('a report still in flight counts when one snapshot shows the task without it', async (t) => {
-  const { runner, second, call, state, deliver } = await twoWorkersNearLimit(t, true);
-  t.after(deliver);
+  const { runner, second, call, state, deliver, transitions, secondId } = await twoWorkersNearLimit(t, true);
   runner.update(state(800, 1000, null, true));
   // The snapshot's task row lacks the first worker's 150, so its total does too: 800 + 150 + 100 is over.
   call(second, 'msg_b', 100);
   await until(() => second.killed);
+  // Let both workers hand their tasks back before the runner stops.
+  deliver();
+  await until(() => transitions.get(secondId)?.length === 2);
+  assert.deepEqual(transitions.get(secondId), ['claim', 'release']);
 });
 
 test('a run whose budget runs out while it is claimed waits, then starts when the limit is raised', async (t) => {
