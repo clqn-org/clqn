@@ -17,7 +17,7 @@ import {
   type SendChat,
 } from '@clqn/shared';
 import type { AgentChoices } from './agent-runner.js';
-import { orchestratorRuntime, type Runtime, runtimes } from './agent-session.js';
+import { checkOrchestratorModel, orchestratorRuntime, type Runtime, runtimes } from './agent-session.js';
 import { clipboardImage, droppedPaths, filesExist, readAttachment } from './attachments.js';
 import {
   backupHostingField,
@@ -461,21 +461,22 @@ export async function runChat(
         chosen?.workerModels !== undefined && chosen.workerModels !== saved?.workerModels
           ? await check(workerModelsField, () => parseWorkerModels(chosen.workerModels!))
           : undefined;
-      if (chosen && agents && saved) {
-        for (const runtime of runtimes) {
-          const model = chosen.orchestratorModels[runtime];
-          if (model !== saved.orchestratorModels[runtime])
-            await check(orchestratorModelField, () => agents.setOrchestratorModel(actor.id, runtime, model));
-        }
-        if (chosen.orchestratorRuntime && chosen.orchestratorRuntime !== saved.orchestratorRuntime)
-          await agents.setOrchestratorRuntime(actor.id, chosen.orchestratorRuntime);
-      }
+      // Local host choices are checked now but saved only after the server accepts the settings.
+      const hostModels = runtimes.filter(
+        (runtime) => chosen && saved && chosen.orchestratorModels[runtime] !== saved.orchestratorModels[runtime],
+      );
+      for (const runtime of hostModels)
+        await check(orchestratorModelField, () => checkOrchestratorModel(chosen!.orchestratorModels[runtime]));
       await api.joinChat(clanId, settings, controller.signal);
       if (plannerLimit !== undefined && plannerLimit !== originalPlannerLimit) {
         await api.setChatPlannerLimit(clanId, plannerLimit, controller.signal);
         setup.originalPlannerLimit = plannerLimit;
       }
       if (chosen && agents) {
+        for (const runtime of hostModels)
+          await agents.setOrchestratorModel(actor.id, runtime, chosen.orchestratorModels[runtime]);
+        if (chosen.orchestratorRuntime && chosen.orchestratorRuntime !== saved?.orchestratorRuntime)
+          await agents.setOrchestratorRuntime(actor.id, chosen.orchestratorRuntime);
         if (workerModels) await agents.setWorkerModels(actor.id, workerModels);
         if (chosen.off.join() !== saved?.off.join()) await agents.choose(chosen.off);
         saved = chosen;

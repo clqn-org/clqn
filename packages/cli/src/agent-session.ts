@@ -109,6 +109,14 @@ export async function readOrchestratorModel(server: string, clanId: string, user
   }
 }
 
+// Throws when the text cannot be saved as a host model; blank means the CLI's default.
+export function checkOrchestratorModel(text: string) {
+  const model = text.trim();
+  if (model && !orchestratorModelId.safeParse(model).success)
+    throw new Error('Enter a model ID without spaces, or leave it blank for the default');
+  return model;
+}
+
 export async function saveOrchestratorModel(
   server: string,
   clanId: string,
@@ -116,9 +124,7 @@ export async function saveOrchestratorModel(
   runtime: Runtime,
   text: string,
 ) {
-  const model = text.trim();
-  if (model && !orchestratorModelId.safeParse(model).success)
-    throw new Error('Enter a model ID without spaces, or leave it blank for the default');
+  const model = checkOrchestratorModel(text);
   await writePrivateJson(hostingPath(`orchestrator-model/${runtime}`, server, clanId, userId), model || null);
 }
 
