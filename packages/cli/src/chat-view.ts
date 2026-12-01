@@ -337,7 +337,7 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
       (runtime && settings.agents?.orchestratorModels[runtime]) ?? '',
       'Default',
     ],
-    [plannerLimitField]: ['Planners', settings.plannerText ?? '', 'Auto'],
+    [plannerLimitField]: ['Planner limit', settings.plannerText ?? '', String(defaultPlannerLimit)],
     [backupHostingField]: ['Backup hosting', settings.backupHosting ? 'On' : 'Off'],
     ...(hasInvite ? { 6: ['Invite', settings.inviteText ?? '', 'Type an email'] } : {}),
     [deleteClanField]: ['Delete clan', settings.deleteText ?? '', 'Type the clan name'],
@@ -354,13 +354,13 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
         : settings.field === backupHostingField
           ? 'Press Enter to allow or stop backup hosting on this device.'
           : settings.field === plannerLimitField
-            ? `Enter a maximum for the clan. Auto allows up to ${defaultPlannerLimit}, depending on available memory.`
+            ? `Enter a maximum for the clan. Blank uses ${defaultPlannerLimit}, fewer on low memory.`
             : settings.field === hostAgentField
               ? 'Press ←→ to choose which agent CLI hosts the orchestrator. Saving applies to new turns.'
               : settings.field === orchestratorModelField
                 ? runtime === 'claude'
-                  ? 'A stronger reasoning model is recommended. ←→ picks opus, sonnet, haiku, or fable, which follow the newest model; or type a full model ID. Blank uses the default. Saving applies to new turns.'
-                  : 'A stronger reasoning model is recommended. Enter a model ID Codex accepts, or leave it blank for the model in your Codex config. Saving applies to new turns.'
+                  ? 'A stronger reasoning model is recommended. ←→ to pick, or type a model ID.'
+                  : 'A stronger reasoning model is recommended. Type a model ID, or leave it blank for your Codex default.'
                 : settings.field === workerModelsField
                   ? 'Enter comma-separated source:model IDs, such as deepseek:deepseek-flash. Blank turns configured workers off.'
                   : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';

@@ -66,7 +66,7 @@ const models = (text: string) => {
 const parallelPlanning = (text: string) => {
   if (!text || /^auto$/i.test(text)) return null;
   const parsed = chatPlannerLimitSchema.safeParse(/^\d+$/.test(text) ? Number(text) : undefined);
-  if (!parsed.success) throw new Error('Planners must be a positive whole number or Auto');
+  if (!parsed.success) throw new Error('Planner limit must be a positive whole number, or blank for the default');
   return parsed.data;
 };
 
@@ -437,22 +437,35 @@ export async function runChat(
         }
       }
       const { value, tokenText, agentText, modelText, plannerText, originalPlannerLimit } = setup;
-      const plannerLimit = plannerText === undefined ? undefined : parallelPlanning(plannerText);
+      // A row that fails to parse is selected so its error and its text are on screen together.
+      const current = setup;
+      const check = async <T>(field: number, parse: () => T | Promise<T>) => {
+        try {
+          return await parse();
+        } catch (error) {
+          current.field = field;
+          current.caret = undefined;
+          throw error;
+        }
+      };
+      const plannerLimit =
+        plannerText === undefined ? undefined : await check(plannerLimitField, () => parallelPlanning(plannerText));
       const settings = {
         ...value,
-        tokenLimit: numeric(tokenText),
-        agentLimit: numeric(agentText),
-        allowedModels: models(modelText),
+        tokenLimit: await check(1, () => numeric(tokenText)),
+        agentLimit: await check(2, () => numeric(agentText)),
+        allowedModels: await check(3, () => models(modelText)),
       };
       const chosen = setup.agents;
       const workerModels =
         chosen?.workerModels !== undefined && chosen.workerModels !== saved?.workerModels
-          ? parseWorkerModels(chosen.workerModels)
+          ? await check(workerModelsField, () => parseWorkerModels(chosen.workerModels!))
           : undefined;
       if (chosen && agents && saved) {
         for (const runtime of runtimes) {
           const model = chosen.orchestratorModels[runtime];
-          if (model !== saved.orchestratorModels[runtime]) await agents.setOrchestratorModel(actor.id, runtime, model);
+          if (model !== saved.orchestratorModels[runtime])
+            await check(orchestratorModelField, () => agents.setOrchestratorModel(actor.id, runtime, model));
         }
         if (chosen.orchestratorRuntime && chosen.orchestratorRuntime !== saved.orchestratorRuntime)
           await agents.setOrchestratorRuntime(actor.id, chosen.orchestratorRuntime);

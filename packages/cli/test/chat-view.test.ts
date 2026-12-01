@@ -71,7 +71,7 @@ test('queued and processing messages shimmer until the orchestrator answers', ()
   assert.doesNotMatch(messageLines({ ...processing, status: 'handled' }, 60, 'me', paint, 3)[0]!, /\x1b\[97m/);
 });
 
-test('parallel planning is editable above Save settings and displays Auto for a blank value', () => {
+test('parallel planning is editable above Save settings and displays the default 5 for a blank value', () => {
   const settings = {
     value: defaultChatSettings,
     tokenText: '',
@@ -83,14 +83,14 @@ test('parallel planning is editable above Save settings and displays Auto for a 
     action: 'Save settings',
   };
   assert.deepEqual(settingsFields(true, false, true, true).slice(-5), [plannerLimitField, 7, 6, 10, 8]);
-  assert.doesNotMatch(settingsLines(settings, 60, painter(false), 12, '').join('\n'), /Planners/);
+  assert.doesNotMatch(settingsLines(settings, 60, painter(false), 12, '').join('\n'), /Planner limit/);
   for (const [input, label] of [
-    ['', 'Auto'],
+    ['', '5'],
     ['7', '7'],
   ] as const) {
     const lines = settingsLines({ ...settings, plannerText: input }, 60, painter(false), 10, '');
     assert.ok(lines.length <= 10);
-    assert.ok(lines.some((line) => line.trimEnd() === `› Planners         ${label}`));
+    assert.ok(lines.some((line) => line.trimEnd() === `› Planner limit    ${label}`));
   }
 });
 
@@ -107,8 +107,8 @@ test('host settings show the orchestrator model and recommend stronger reasoning
     settingsLines({ ...settings, ...extra }, 65, painter(false), 20, '').join('\n');
   assert.doesNotMatch(render({}), /Host model/);
   assert.match(render({ orchestratorRuntime: 'codex' }), /Host agent {7}Codex\n› Host model {7}Default/);
-  assert.match(render({ orchestratorRuntime: 'claude' }), /picks opus,\s+sonnet, haiku, or fable/);
-  assert.match(render({ orchestratorRuntime: 'codex' }), /model\s+in\s+your\s+Codex\s+config/);
+  assert.match(render({ orchestratorRuntime: 'claude' }), /←→ to pick, or type a\s+model ID/);
+  assert.match(render({ orchestratorRuntime: 'codex' }), /blank for your Codex\s+default/);
   assert.match(
     render({ orchestratorRuntime: 'claude', field: hostAgentField }),
     /› Host agent {7}Claude Code[\s\S]*choose which agent CLI hosts/,
