@@ -109,6 +109,15 @@ test('PostgreSQL: models must be supported by the worker and allowed by its owne
   assert.equal(await errorCode(await claim(), 409), 'MODEL_NOT_ALLOWED');
   assert.equal((await setAllowedModels([grok, deepseek])).status, 200);
   assert.equal((await claim()).status, 200);
+  // A worker that waited for budget confirms its claim, which checks the model again. The claim stays its own.
+  assert.equal((await setAllowedModels([gemini])).status, 200);
+  assert.equal(await errorCode(await claim(), 409), 'MODEL_NOT_ALLOWED');
+  assert.equal((await setAllowedModels([grok, deepseek])).status, 200);
+  assert.equal((await setModels(member.token, [grok])).status, 200);
+  assert.equal(await errorCode(await claim(), 409), 'MODEL_NOT_SUPPORTED');
+  assert.equal((await state()).runs.find(({ messageId }) => messageId === run!.messageId)?.status, 'running');
+  assert.equal((await setModels(member.token, supportedModels)).status, 200);
+  assert.equal((await claim()).status, 200);
   assert.equal((await setModels(member.token, [])).status, 200);
   assert.equal((await request(workerToken, `/chat/tasks/${run!.taskId}/usage`, { tokens: 25 })).status, 200);
   assert.equal((await request(workerToken, `/tasks/${run!.taskId}/release`, {})).status, 200);
@@ -190,11 +199,11 @@ test('PostgreSQL: the owner can cancel exactly one queued delegation and release
   assert.equal((await cancel(host.token)).status, 403);
   assert.equal((await cancel(workerToken)).status, 403);
   assert.equal((await cancel(member.token, randomUUID())).status, 409);
-  assert.deepEqual((await state()).usage, { tokens: 0, reserved: 50, agents: 1 });
+  assert.deepEqual((await state()).usage, { tokens: 0, reserved: 50, agents: 1, snapshot: true });
   assert.equal((await cancel(member.token)).status, 200);
   assert.equal((await cancel(member.token)).status, 200);
   const released = await state();
-  assert.deepEqual(released.usage, { tokens: 0, reserved: 0, agents: 0 });
+  assert.deepEqual(released.usage, { tokens: 0, reserved: 0, agents: 0, snapshot: true });
   assert.equal(released.runs[0]?.status, 'released');
   assert.equal(released.runs[0]?.canCancel, undefined);
   const [events] =

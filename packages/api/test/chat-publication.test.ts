@@ -59,7 +59,7 @@ test('PostgreSQL: a chat claimant publishes a linked branch and the leader appro
     [200, 200],
   );
   assert.equal((await state()).runs[0]?.repository?.state, 'pending');
-  assert.deepEqual((await state()).usage, { agents: 0, tokens: 0, reserved: 12 });
+  assert.deepEqual((await state()).usage, { agents: 0, tokens: 0, reserved: 12, snapshot: true });
   const { taskId: nextTaskId, messageId: nextMessageId } = await delegate('Next assigned work');
   const prNumber = 42;
   const prUrl = `https://github.com/${slug}/pull/${prNumber}`;
