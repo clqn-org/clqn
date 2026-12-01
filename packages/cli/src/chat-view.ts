@@ -96,6 +96,8 @@ interface SettingsView {
   deleteText?: string | undefined;
   backupHosting?: boolean | undefined;
   field: number;
+  // Caret position, in characters, within the selected text row; undefined means the end.
+  caret?: number | undefined;
   action: string;
 }
 interface View {
@@ -241,7 +243,8 @@ export const deleteClanField = 10;
 export const plannerLimitField = 11;
 export const orchestratorModelField = 12;
 export const workerModelsField = 13;
-export const settingsFields = (
+// Settings, then the session action on its own, then clan and account actions.
+export const settingsGroups = (
   hasInvite: boolean,
   hasBackup: boolean,
   hasDelete = false,
@@ -249,27 +252,59 @@ export const settingsFields = (
   hasOrchestratorModel = false,
   hasWorkerModels = false,
 ) => [
-  0,
-  1,
-  2,
-  3,
-  4,
-  5,
-  ...(hasWorkerModels ? [workerModelsField] : []),
-  ...(hasOrchestratorModel ? [orchestratorModelField] : []),
-  ...(hasInvite ? [6] : []),
-  ...(hasPlanner ? [plannerLimitField] : []),
-  ...(hasBackup ? [backupHostingField] : []),
-  hasInvite ? 7 : 6,
-  ...(hasDelete ? [deleteClanField] : []),
-  hasInvite ? 8 : 7,
+  [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    ...(hasWorkerModels ? [workerModelsField] : []),
+    ...(hasOrchestratorModel ? [orchestratorModelField] : []),
+    ...(hasPlanner ? [plannerLimitField] : []),
+    ...(hasBackup ? [backupHostingField] : []),
+  ],
+  [hasInvite ? 7 : 6],
+  [...(hasInvite ? [6] : []), ...(hasDelete ? [deleteClanField] : []), hasInvite ? 8 : 7],
 ];
+export const settingsFields = (...args: Parameters<typeof settingsGroups>) => settingsGroups(...args).flat();
+
+// The raw text of an editable row, or undefined for rows that are not typed into.
+export function settingText(settings: Omit<SettingsView, 'action'>, field: number, runtime?: Runtime) {
+  if (field === 1) return settings.tokenText;
+  if (field === 2) return settings.agentText;
+  if (field === 3) return settings.modelText;
+  if (field === 6) return settings.inviteText;
+  if (field === deleteClanField) return settings.deleteText;
+  if (field === plannerLimitField) return settings.plannerText;
+  if (field === orchestratorModelField) return runtime && settings.agents?.orchestratorModels[runtime];
+  if (field === workerModelsField) return settings.agents?.workerModels;
+}
+
+// Shows the text around the caret as an inverse cell; an empty row puts the caret on its muted placeholder.
+function editing(value: string, caret: number, room: number, placeholder: string, paint: Paint) {
+  const chars = characters(plain(value));
+  if (!chars.length) {
+    const [first = ' ', ...rest] = characters(placeholder);
+    return paint(first, [7]) + paint(take(rest.join(''), room - cells(first)), 'muted');
+  }
+  const at = Math.max(0, Math.min(caret, chars.length));
+  let start = at;
+  let used = 0;
+  while (start > 0 && used + cells(chars[start - 1]!) < room) used += cells(chars[--start]!);
+  const under = chars[at] ?? ' ';
+  return (
+    paint(chars.slice(start, at).join(''), 'accent') +
+    paint(under, [7]) +
+    paint(take(chars.slice(at + 1).join(''), room - used - cells(under)), 'accent')
+  );
+}
 
 // The selected setting row and the notice always fit; the hint, title, key help, and blank lines fill what room is left.
 export function settingsLines(settings: SettingsView, columns: number, paint: Paint, room: number, notice: string) {
   const hasInvite = settings.inviteText !== undefined;
   const runtime = settings.orchestratorRuntime;
-  const fields = settingsFields(
+  const groups = settingsGroups(
     hasInvite,
     settings.backupHosting !== undefined,
     settings.deleteText !== undefined,
@@ -277,17 +312,32 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     runtime !== undefined,
     settings.agents?.workerModels !== undefined,
   );
-  const labels = [
-    `Spawn approval   ${settings.value.approval === 'manual' ? 'Manual' : 'Automatic'}`,
-    `Token limit      ${settings.tokenText || '∞'}`,
-    `Agent limit      ${settings.agentText || '∞'}`,
-    `Models           ${plain(settings.modelText) || 'Any'}`,
-    `Worker commands  ${{ off: 'Off', sandboxed: 'Sandboxed', unrestricted: 'Unrestricted' }[settings.value.commands]}`,
-    `Agents           ${agentsText(settings.agents)}`,
-    ...(settings.inviteText === undefined ? [] : [`Invite           ${plain(settings.inviteText) || 'Type an email'}`]),
-    settings.action,
-    'Sign out',
-  ];
+  const fields = groups.flat();
+  const rows: Record<number, [label: string, value: string, placeholder?: string, suffix?: string]> = {
+    0: ['Spawn approval', settings.value.approval === 'manual' ? 'Manual' : 'Automatic'],
+    1: ['Token limit', settings.tokenText, '∞'],
+    2: ['Agent limit', settings.agentText, '∞'],
+    3: ['Models', settings.modelText, 'Any'],
+    4: [
+      'Worker commands',
+      { off: 'Off', sandboxed: 'Sandboxed', unrestricted: 'Unrestricted' }[settings.value.commands],
+    ],
+    5: ['Agents', agentsText(settings.agents)],
+    [workerModelsField]: ['Worker models', settings.agents?.workerModels ?? '', 'Off'],
+    [orchestratorModelField]: [
+      'Host model',
+      (runtime && settings.agents?.orchestratorModels[runtime]) ?? '',
+      'Default',
+      runtime ? ` (${runtimeNames[runtime]})` : '',
+    ],
+    [plannerLimitField]: ['Planners', settings.plannerText ?? '', 'Auto'],
+    [backupHostingField]: ['Backup hosting', settings.backupHosting ? 'On' : 'Off'],
+    ...(hasInvite ? { 6: ['Invite', settings.inviteText ?? '', 'Type an email'] } : {}),
+    [deleteClanField]: ['Delete clan', settings.deleteText ?? '', 'Type the clan name'],
+    [hasInvite ? 7 : 6]: [settings.action, ''],
+    [hasInvite ? 8 : 7]: ['Sign out', ''],
+  };
+  const typing = settingText(settings, settings.field, runtime) !== undefined;
   const hint =
     hasInvite && settings.field === 6
       ? 'Type a teammate’s email and press Enter to invite them to this clan.'
@@ -307,41 +357,44 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
   const shownRows = Math.max(1, Math.min(fields.length, room - (notice ? 1 : 0)));
   const selected = Math.max(0, fields.indexOf(settings.field));
   const first = Math.max(0, Math.min(selected - Math.floor(shownRows / 2), fields.length - shownRows));
-  const visible = fields.slice(first, first + shownRows);
-  let spare = room - visible.length - (notice ? 1 : 0);
+  const visible = new Set(fields.slice(first, first + shownRows));
+  let spare = room - visible.size - (notice ? 1 : 0);
   const fits = (lines: number) => {
     if (spare < lines) return false;
     spare -= lines;
     return true;
   };
-  const [showHint, showTitle, showKeys, showGap, showTop] = [
+  const shownGroups = groups
+    .map((group) => group.filter((field) => visible.has(field)))
+    .filter((group) => group.length);
+  const [showHint, showTitle, showGroups, showKeys, showGap, showTop] = [
     fits(hintLines.length),
     fits(1),
+    fits(shownGroups.length - 1),
     fits(2),
     fits(1),
     fits(1),
   ];
+  const line = (field: number) => {
+    const [label, value, placeholder = '', suffix = ''] = rows[field]!;
+    const name = value || placeholder ? pad(label, 17) : label;
+    if (field !== settings.field) return clip(`  ${name}${plain(value) || placeholder}${suffix}`, columns);
+    const room = columns - 2 - width(name) - width(suffix);
+    if (!typing || room < 2) return paint(clip(`› ${name}${plain(value) || placeholder}${suffix}`, columns), 'accent');
+    return (
+      paint(`› ${name}`, 'accent') +
+      editing(value, settings.caret ?? value.length, room, placeholder, paint) +
+      paint(suffix, 'accent')
+    );
+  };
   return [
     ...(showTop ? [''] : []),
     ...(showTitle ? [paint('Session settings', 'bold')] : []),
     ...(showGap ? [''] : []),
-    ...visible.map((field) => {
-      const label =
-        field === backupHostingField
-          ? `Backup hosting   ${settings.backupHosting ? 'On' : 'Off'}`
-          : field === deleteClanField
-            ? `Delete clan      ${plain(settings.deleteText ?? '') || 'Type the clan name'}`
-            : field === plannerLimitField
-              ? `Planners         ${plain(settings.plannerText ?? '') || 'Auto'}`
-              : field === orchestratorModelField && runtime
-                ? `Host model       ${plain(settings.agents?.orchestratorModels[runtime] ?? '') || 'Default'} (${runtimeNames[runtime]})`
-                : field === workerModelsField
-                  ? `Worker models    ${plain(settings.agents?.workerModels ?? '') || 'Off'}`
-                  : labels[field]!;
-      const line = clip(`${field === settings.field ? '›' : ' '} ${label}`, columns);
-      return field === settings.field ? paint(line, 'accent') : line;
-    }),
-    ...(showKeys ? ['', paint(clip('↑↓ Move  ←→ Change  Enter Select  Esc Back', columns), 'muted')] : []),
+    ...shownGroups.flatMap((group, index) => [...(index && showGroups ? [''] : []), ...group.map(line)]),
+    ...(showKeys
+      ? ['', paint(clip(`↑↓ Move  ←→ ${typing ? 'Cursor' : 'Change'}  Enter Select  Esc Back`, columns), 'muted')]
+      : []),
     ...(showHint ? hintLines : []),
     ...(notice ? [notice] : []),
   ];

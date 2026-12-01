@@ -8,6 +8,7 @@ import {
   painter,
   plannerLimitField,
   settingsFields,
+  settingsGroups,
   settingsLines,
   threaded,
   workerModelsField,
@@ -79,7 +80,7 @@ test('parallel planning is editable above Save settings and displays Auto for a 
     field: plannerLimitField,
     action: 'Save settings',
   };
-  assert.deepEqual(settingsFields(true, false, true, true).slice(-4), [plannerLimitField, 7, 10, 8]);
+  assert.deepEqual(settingsFields(true, false, true, true).slice(-5), [plannerLimitField, 7, 6, 10, 8]);
   assert.doesNotMatch(settingsLines(settings, 60, painter(false), 12, '').join('\n'), /Planners/);
   for (const [input, label] of [
     ['', 'Auto'],
@@ -87,7 +88,7 @@ test('parallel planning is editable above Save settings and displays Auto for a 
   ] as const) {
     const lines = settingsLines({ ...settings, plannerText: input }, 60, painter(false), 10, '');
     assert.ok(lines.length <= 10);
-    assert.ok(lines.includes(`› Planners         ${label}`));
+    assert.ok(lines.some((line) => line.trimEnd() === `› Planners         ${label}`));
   }
 });
 
@@ -351,4 +352,62 @@ test('a long draft wraps in the composer and keeps the caret on screen', () => {
   const start = chatFrame({ ...view, draft, caret: 0 });
   assert.ok(frame.cursor && start.cursor && frame.cursor.row > start.cursor.row);
   assert.equal(start.cursor.column, frame.lines[start.cursor.row]!.indexOf('word'));
+});
+
+test('the session action sits alone between the settings and the clan actions', () => {
+  assert.deepEqual(settingsGroups(true, true, true, true, true, true), [
+    [0, 1, 2, 3, 4, 5, workerModelsField, orchestratorModelField, plannerLimitField, 9],
+    [7],
+    [6, 10, 8],
+  ]);
+  assert.deepEqual(settingsGroups(false, false), [[0, 1, 2, 3, 4, 5], [6], [7]]);
+  const lines = settingsLines(
+    {
+      value: defaultChatSettings,
+      tokenText: '',
+      agentText: '',
+      modelText: '',
+      inviteText: '',
+      deleteText: '',
+      field: 7,
+      action: 'Start session',
+    },
+    60,
+    painter(false),
+    30,
+    '',
+  );
+  const at = (text: RegExp) => lines.findIndex((line) => text.test(line));
+  assert.equal(lines[at(/Start session/) - 1], '');
+  assert.equal(lines[at(/Start session/) + 1], '');
+  assert.equal(lines[at(/Invite/) + 1], '  Delete clan      Type the clan name');
+  assert.equal(lines[at(/Delete clan/) + 1], '  Sign out');
+});
+
+test('typed settings rows show an inverse caret that follows the cursor', () => {
+  const paint = painter(true);
+  const settings = {
+    value: defaultChatSettings,
+    tokenText: '',
+    agentText: '',
+    modelText: '',
+    field: workerModelsField,
+    action: 'Save settings',
+    orchestratorRuntime: 'codex' as const,
+    agents: {
+      installed: ['codex' as const],
+      off: [],
+      orchestratorModels: { codex: 'gpt', claude: '' },
+      workerModels: 'abc',
+    },
+  };
+  const row = (extra: Partial<Parameters<typeof settingsLines>[0]>) =>
+    settingsLines({ ...settings, ...extra }, 60, paint, 30, '').find((line) => line.includes('\x1b[7m'))!;
+  assert.match(row({ caret: 1 }), /a.*\x1b\[7mb.*c/);
+  assert.match(row({}), /abc.*\x1b\[7m /);
+  assert.match(row({ field: orchestratorModelField, caret: 0 }), /Host model.*\x1b\[7mg.*pt.*\(Codex\)/);
+  // A long value scrolls so the caret stays visible.
+  const long = row({ agents: { ...settings.agents, workerModels: `${'x'.repeat(200)}END` } });
+  assert.match(long, /END.*\x1b\[7m /);
+  assert.doesNotMatch(row({ field: 0 }) ?? '', /\x1b\[7m/);
 });

@@ -133,7 +133,7 @@ test('chat screen offers Ctrl+G metrics, drops the token graph, and settings fit
   }).lines.join('\n');
   assert.match(any, /› Models {11}Any/);
   assert.match(settings.at(-1)!, /Enter a whole number or none/);
-  // Leaders get an Invite row above the session action, with its own hint.
+  // Leaders get an Invite row below the session action, grouped with Sign out, with its own hint.
   const leader = chatFrame({
     ...base,
     settings: {
@@ -146,7 +146,7 @@ test('chat screen offers Ctrl+G metrics, drops the token graph, and settings fit
       action: 'Save settings',
     },
   }).lines.join('\n');
-  assert.match(leader, /› Invite {11}pal@example\.com\n\s+Save settings\n\s+Sign out/);
+  assert.match(leader, /Save settings\n\s*\n\s+› Invite {11}pal@example\.com \n\s+Sign out/);
   assert.match(leader, /press Enter to invite them/);
   assert.doesNotMatch(any, /Invite|Delete clan/);
   // Leaders also get a Delete clan row above Sign out, confirmed by typing the clan name.
@@ -163,7 +163,7 @@ test('chat screen offers Ctrl+G metrics, drops the token graph, and settings fit
       action: 'Save settings',
     },
   }).lines.join('\n');
-  assert.match(deleting, /Save settings\n\s+› Delete clan {6}My cl\n\s+Sign out/);
+  assert.match(deleting, /Save settings\n\s*\n\s+Invite.*\n\s+› Delete clan {6}My cl \n\s+Sign out/);
   assert.match(deleting, /delete it for every member\. This cannot be undone\./);
 
   // At the smallest size, every row and the notice still fit; the title and hints make room.
