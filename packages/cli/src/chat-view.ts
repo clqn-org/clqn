@@ -298,8 +298,8 @@ function editing(value: string, caret: number, room: number, placeholder: string
   const at = Math.max(0, Math.min(caret, chars.length));
   let start = at;
   let used = 0;
-  while (start > 0 && used + cells(chars[start - 1]!) < room) used += cells(chars[--start]!);
   const under = chars[at] ?? ' ';
+  while (start > 0 && used + cells(chars[start - 1]!) + cells(under) <= room) used += cells(chars[--start]!);
   return (
     paint(chars.slice(start, at).join(''), 'accent') +
     paint(under, [7]) +
@@ -359,7 +359,7 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
               ? 'Press ←→ to choose which agent CLI hosts the orchestrator. Saving applies to new turns.'
               : settings.field === orchestratorModelField
                 ? runtime === 'claude'
-                  ? 'A stronger reasoning model is recommended. ←→ to pick, or type a model ID.'
+                  ? `A stronger reasoning model is recommended. ${typing ? 'Type a model ID, or clear it to pick with ←→.' : '←→ to pick, or type a model ID.'}`
                   : 'A stronger reasoning model is recommended. Type a model ID, or leave it blank for your Codex default.'
                 : settings.field === workerModelsField
                   ? 'Enter comma-separated source:model IDs, such as deepseek:deepseek-flash. Blank turns configured workers off.'

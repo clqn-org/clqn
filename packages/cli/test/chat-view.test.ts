@@ -447,3 +447,45 @@ test('Claude Code host models cycle short names with ←→ until a full ID is t
   assert.match(keys('claude-opus-4-8')!, /←→ Cursor/);
   assert.match(keys('', 'codex')!, /←→ Cursor/);
 });
+
+test('a wide character under the caret keeps the settings row within its width', () => {
+  const row = settingsLines(
+    {
+      value: defaultChatSettings,
+      tokenText: '',
+      agentText: '',
+      modelText: `${'m'.repeat(80)}界`,
+      field: 3,
+      caret: 80,
+      action: 'Save settings',
+    },
+    40,
+    painter(false),
+    30,
+    '',
+  ).find((line) => line.startsWith('› Models'))!;
+  assert.ok(width(row) <= 40);
+  assert.match(row, /界$/);
+});
+
+test('the Claude Code Host model hint follows whether ←→ picks or moves the caret', () => {
+  const hint = (model: string) =>
+    settingsLines(
+      {
+        value: defaultChatSettings,
+        tokenText: '',
+        agentText: '',
+        modelText: '',
+        field: orchestratorModelField,
+        action: 'Save settings',
+        orchestratorRuntime: 'claude',
+        agents: { installed: ['claude'], off: [], orchestratorModels: { codex: '', claude: model } },
+      },
+      120,
+      painter(false),
+      30,
+      '',
+    ).join('\n');
+  assert.match(hint('opus'), /←→ to pick, or type a model ID/);
+  assert.match(hint('claude-opus-4-8'), /Type a model ID, or clear it to pick with ←→/);
+});

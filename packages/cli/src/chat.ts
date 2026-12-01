@@ -439,17 +439,18 @@ export async function runChat(
       const { value, tokenText, agentText, modelText, plannerText, originalPlannerLimit } = setup;
       // A row that fails to parse is selected so its error and its text are on screen together.
       const current = setup;
-      const check = async <T>(field: number, parse: () => T | Promise<T>) => {
+      // Checks run in display order, so the first bad row on screen is the one selected.
+      const check = async <T>(field: number, parse: () => T | Promise<T>, runtime?: Runtime) => {
         try {
           return await parse();
         } catch (error) {
           current.field = field;
           current.caret = undefined;
+          // A host model that failed for the other runtime is only on screen with that runtime selected.
+          if (runtime && current.agents) current.agents = { ...current.agents, orchestratorRuntime: runtime };
           throw error;
         }
       };
-      const plannerLimit =
-        plannerText === undefined ? undefined : await check(plannerLimitField, () => parallelPlanning(plannerText));
       const settings = {
         ...value,
         tokenLimit: await check(1, () => numeric(tokenText)),
@@ -466,7 +467,15 @@ export async function runChat(
         (runtime) => chosen && saved && chosen.orchestratorModels[runtime] !== saved.orchestratorModels[runtime],
       );
       for (const runtime of hostModels)
-        await check(orchestratorModelField, () => checkOrchestratorModel(chosen!.orchestratorModels[runtime]));
+        await check(orchestratorModelField, () => checkOrchestratorModel(chosen!.orchestratorModels[runtime]), runtime);
+      // The member's Models limit covers the orchestrator they host, as it does their workers.
+      const host = modelRuntime();
+      if (host && settings.allowedModels && !settings.allowedModels.includes(chosen!.orchestratorModels[host].trim()))
+        await check(orchestratorModelField, () => {
+          throw new Error('Host model must be one of your allowed Models');
+        });
+      const plannerLimit =
+        plannerText === undefined ? undefined : await check(plannerLimitField, () => parallelPlanning(plannerText));
       await api.joinChat(clanId, settings, controller.signal);
       if (plannerLimit !== undefined && plannerLimit !== originalPlannerLimit) {
         await api.setChatPlannerLimit(clanId, plannerLimit, controller.signal);
@@ -700,7 +709,9 @@ export async function runChat(
     if (!text || !allowed.test(text)) return true;
     const chars = characters(value);
     const at = Math.min(setup.caret ?? chars.length, chars.length);
-    const insert = characters(text).slice(0, Math.max(0, max - chars.length));
+    // Caps count UTF-16 code units, as the API does, and drop whole characters to fit.
+    const insert = characters(text);
+    while (insert.length && value.length + insert.join('').length > max) insert.pop();
     setText(setup, setup.field, [...chars.slice(0, at), ...insert, ...chars.slice(at)].join(''));
     setup.caret = at + insert.length;
     return true;
