@@ -30,7 +30,7 @@ Press **Ctrl+F** to give a draft priority in routing. Task planning and approved
 
 Drag an image or PDF onto the terminal, or paste its path, to attach it. Press **Ctrl+V** to attach an image from the clipboard (macOS, and Linux with `wl-paste` or `xclip`). Each file shows as a placeholder such as `[Image #1]` in your draft; delete the placeholder to remove it. A message can carry up to 4 PNG, JPEG, GIF, WebP, or PDF files of up to 5 MB each.
 
-Every clan member can open what you attach. The orchestrator sees only file names. The worker a task is delegated to gets the files from that task's request, its clarifications, and follow-ups sent before the delegation. A follow-up sent to a worker that is already running reaches it as text, with only the placeholders.
+Every clan member can open what you attach. The orchestrator sees attached images and the names of other files. The worker a task is delegated to gets the files from that task's request, its clarifications, and follow-ups sent before the delegation. A follow-up sent to a worker that is already running reaches it as text, with only the placeholders.
 
 If the orchestrator needs more detail, a question appears above the composer. Press **Ctrl+Q**, type your answer, and press **Enter**.
 

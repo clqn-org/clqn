@@ -13,6 +13,7 @@ import {
   ClqnClient,
   chatUsageSchema,
   gitShaSchema,
+  missingAsUndefined,
   repositoryInputSchema,
   type Task,
   type WorkerCommands,
@@ -425,14 +426,16 @@ async function downloadAttachments(api: ClqnClient, clanId: string, run: ChatRun
   if (!run.attachments?.length) return [];
   const dir = attachmentsPath(run.taskId);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  return Promise.all(
+  const paths = await Promise.all(
     run.attachments.map(async ({ id, name }, index) => {
-      const { data } = await api.chatAttachment(clanId, id);
+      const file = await missingAsUndefined(api.chatAttachment(clanId, id));
+      if (!file) return undefined;
       const path = join(dir, `${index + 1}-${name.replace(/[^\w.-]+/g, '_')}`);
-      await writeFile(path, Buffer.from(data, 'base64'), { mode: 0o600 });
+      await writeFile(path, Buffer.from(file.data, 'base64'), { mode: 0o600 });
       return path;
     }),
   );
+  return paths.filter((path) => path !== undefined);
 }
 
 export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {

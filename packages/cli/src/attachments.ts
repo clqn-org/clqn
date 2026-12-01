@@ -55,6 +55,18 @@ export function droppedPaths(text: string, platform = process.platform): string[
   return paths;
 }
 
+export async function filesExist(paths: string[]) {
+  const found = await Promise.all(
+    paths.map((path) =>
+      stat(path).then(
+        (info) => info.isFile(),
+        () => false,
+      ),
+    ),
+  );
+  return found.every(Boolean);
+}
+
 export async function readAttachment(path: string): Promise<ChatAttachmentInput> {
   const name = basename(path);
   const info = await stat(path).catch(() => undefined);
@@ -70,7 +82,8 @@ function output(command: string, args: string[]): Promise<Buffer | undefined> {
     execFile(
       command,
       args,
-      { encoding: 'buffer', maxBuffer: chatAttachmentLimit.bytes * 3, timeout: 5000 },
+      // AppleScript prints the image as hex, twice its size. Leave room to report an oversized image.
+      { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 15_000 },
       (error, stdout) => resolve(error ? undefined : stdout),
     );
   });

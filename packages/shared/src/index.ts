@@ -175,6 +175,14 @@ export class ApiError extends Error {
 }
 
 // Both adapters use this client; collaboration rules belong on the API server.
+// Old attachments may have been removed by cleanup. Callers skip those files.
+export function missingAsUndefined<T>(pending: Promise<T>): Promise<T | undefined> {
+  return pending.catch((error: unknown) => {
+    if (error instanceof ApiError && error.status === 404) return undefined;
+    throw error;
+  });
+}
+
 export class ClqnClient {
   private readonly baseUrl: URL;
   constructor(
@@ -282,10 +290,11 @@ export class ClqnClient {
     const timeout = body.attachments ? 120_000 : undefined;
     return this.request(`${this.chatPath(clanId)}/messages`, chatMessageSchema, body, signal, timeout);
   }
-  // Any member of the clan, or one of their agents, can download a message's attachment.
-  chatAttachment(clanId: string, id: string, signal?: AbortSignal) {
+  // Chat members download any attachment. The orchestrator host passes its lease; a worker reads its task's files.
+  chatAttachment(clanId: string, id: string, signal?: AbortSignal, leaseId?: string) {
+    const query = leaseId ? `?lease=${encodeURIComponent(leaseId)}` : '';
     return this.request(
-      `${this.chatPath(clanId)}/attachments/${encodeURIComponent(id)}`,
+      `${this.chatPath(clanId)}/attachments/${encodeURIComponent(id)}${query}`,
       chatAttachmentFileSchema,
       undefined,
       signal,

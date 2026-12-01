@@ -18,7 +18,7 @@ import {
 } from '@clqn/shared';
 import type { AgentChoices } from './agent-runner.js';
 import { orchestratorRuntime, type Runtime, runtimes } from './agent-session.js';
-import { clipboardImage, droppedPaths, readAttachment } from './attachments.js';
+import { clipboardImage, droppedPaths, filesExist, readAttachment } from './attachments.js';
 import {
   backupHostingField,
   characters,
@@ -614,7 +614,13 @@ export async function runChat(
       // Forget files whose placeholder was deleted, then number after the highest one left.
       attachments = attachments.filter(({ label }) => draft.includes(label));
       const number = Math.max(0, ...attachments.map((attachment) => attachment.number)) + 1;
-      const label = file.type === 'application/pdf' ? `[PDF #${number}: ${file.name}]` : `[Image #${number}]`;
+      // Build the label as the draft will store it, so the send-time check finds it.
+      const name = plain(file.name).slice(0, 80);
+      const label = file.type === 'application/pdf' ? `[PDF #${number}: ${name}]` : `[Image #${number}]`;
+      if (draft.length + label.length + 1 > 4000) {
+        notice = 'The draft has no room for another attachment';
+        return;
+      }
       attachments.push({ label, number, file });
       edit(`${label} `);
     } catch (error) {
@@ -624,7 +630,13 @@ export async function runChat(
     }
   }
 
-  async function attachPaths(paths: string[]) {
+  // A pasted path to a file that isn't here, such as one in another repository, stays text.
+  async function attachPaths(paths: string[], text: string) {
+    if (!(await filesExist(paths))) {
+      edit(text);
+      draw();
+      return;
+    }
     for (const path of paths) await attach(() => readAttachment(path));
   }
 
@@ -862,7 +874,7 @@ export async function runChat(
       if (key.name === 'paste-end') {
         const paths = droppedPaths(paste);
         if (state && !setup && !metrics && !reviews && !approvalFocused) {
-          if (paths) void attachPaths(paths);
+          if (paths) void attachPaths(paths, paste);
           else edit(paste);
         } else if (setup?.inviteText !== undefined && setup.field === 6) {
           setup.inviteText = ((replaceField ? '' : setup.inviteText) + plain(paste).trim()).slice(0, 254);

@@ -355,7 +355,23 @@ export async function chatActivity(db: WorkspaceDb, clanId: string, viewer: Acto
   };
 }
 
-export async function chatAttachment(db: WorkspaceDb, clanId: string, id: string) {
+// A worker reads only files on the current delegation of a task assigned to it.
+export async function chatAttachment(db: WorkspaceDb, clanId: string, id: string, workerId?: string) {
+  if (workerId) {
+    const [delegation] = await db
+      .select({ id: chatMessages.id })
+      .from(chatMessages)
+      .innerJoin(tasks, eq(tasks.id, chatMessages.taskId))
+      .where(
+        and(
+          messageScope(clanId),
+          eq(tasks.assignedAgentId, workerId),
+          sql`${chatMessages.proposal}->'attachments' @> ${JSON.stringify([{ id }])}::jsonb`,
+        ),
+      )
+      .limit(1);
+    if (!delegation) throw new ApiError(404, 'NOT_FOUND', 'Attachment not found');
+  }
   const [file] = await db
     .select()
     .from(chatAttachments)

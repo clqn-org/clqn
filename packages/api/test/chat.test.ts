@@ -297,6 +297,7 @@ test('PostgreSQL: attachments reach clan members and the delegated worker only',
   const clan = await connection.store.createClan(host.user.id, 'Attachments');
   const coordinator = await connection.store.registerAgent(host.user, clan.id, 'Coordinator', 'orchestrator');
   const worker = await connection.store.registerAgent(host.user, clan.id, 'Worker');
+  const otherWorker = await connection.store.registerAgent(host.user, clan.id, 'Other worker');
   const app = createApp(connection.store, connection.db);
   const chat = (token: string, suffix: string, body?: object) =>
     app.request(`/v1/clans/${clan.id}/chat${suffix}`, {
@@ -330,7 +331,12 @@ test('PostgreSQL: attachments reach clan members and the delegated worker only',
   const download = async (token: string, id: string) => chat(token, `/attachments/${id}`);
   assert.equal((await download(outsider.token, image!.id)).status, 404);
   assert.equal((await download(host.token, randomUUID())).status, 404);
-  const file = chatAttachmentFileSchema.parse(await (await download(coordinator.token, image!.id)).json());
+  // A clan member must join the chat first, and an agent without the host lease reads only its own task's files.
+  await connection.db.execute(sql`insert into memberships (clan_id, user_id) values (${clan.id}, ${outsider.user.id})`);
+  assert.equal((await download(outsider.token, image!.id)).status, 403);
+  assert.equal((await download(coordinator.token, image!.id)).status, 404);
+  assert.equal((await download(worker.token, image!.id)).status, 404);
+  const file = chatAttachmentFileSchema.parse(await (await download(host.token, image!.id)).json());
   assert.equal(Buffer.from(file.data, 'base64').toString(), 'png bytes');
 
   // A delegated answer to a clarification carries both messages' files to the worker.
@@ -358,4 +364,5 @@ test('PostgreSQL: attachments reach clan members and the delegated worker only',
   );
   const worked = chatAttachmentFileSchema.parse(await (await download(worker.token, run!.attachments![1]!.id)).json());
   assert.equal(Buffer.from(worked.data, 'base64').toString(), 'pdf bytes');
+  assert.equal((await download(otherWorker.token, run!.attachments![1]!.id)).status, 404);
 });

@@ -5,6 +5,7 @@ import {
   chatDecisionSchema,
   chatRouteDecisionSchema,
   defaultPlannerLimit,
+  missingAsUndefined,
   requiresWorkerModelCapability,
 } from '@clqn/shared';
 
@@ -76,12 +77,21 @@ function compact({ id, text, replyTo, role, sequence, attachments }: ChatInbox['
 }
 
 // The images attached to the messages a turn's prompt includes, in that order.
-async function imagesOf(host: Host, clanId: string, messages: (ChatInbox['messages'][number] | undefined)[]) {
+async function imagesOf(
+  host: Host,
+  clanId: string,
+  messages: (ChatInbox['messages'][number] | undefined)[],
+  signal: AbortSignal,
+) {
   const attached = messages.flatMap((message) => message?.attachments ?? []);
   const images = attached.filter(({ type }) => type.startsWith('image/'));
-  return Promise.all(
-    images.map(async ({ id, type }) => ({ type, data: (await host.api.chatAttachment(clanId, id)).data })),
+  const files = await Promise.all(
+    images.map(async ({ id, type }) => {
+      const file = await missingAsUndefined(host.api.chatAttachment(clanId, id, signal, host.leaseId));
+      return file && { type, data: file.data };
+    }),
   );
+  return files.filter((file) => file !== undefined);
 }
 
 function clarification(inbox: ChatInbox) {
@@ -149,7 +159,8 @@ export function createOrchestration(
       .slice(0, 24);
     try {
       const held = clarification(inbox);
-      const images = await imagesOf(host, clanId, [held && inbox.held?.find(({ id }) => id === next.replyTo), next]);
+      const heldRequest = held && inbox.held?.find(({ id }) => id === next.replyTo);
+      const images = await imagesOf(host, clanId, [heldRequest, next], signal);
       const text = await host.generate(
         'router',
         routerInstructions,
@@ -236,11 +247,16 @@ export function createOrchestration(
         busy: busy.has(id),
       }));
     const request = root && root.id !== inbox.next.id ? root : undefined;
-    const images = await imagesOf(host, clanId, [
-      request,
-      inbox.held?.find(({ id: heldId }) => heldId === inbox.next?.replyTo && heldId !== request?.id),
-      inbox.next,
-    ]);
+    const images = await imagesOf(
+      host,
+      clanId,
+      [
+        request,
+        inbox.held?.find(({ id: heldId }) => heldId === inbox.next?.replyTo && heldId !== request?.id),
+        inbox.next,
+      ],
+      signal,
+    );
     signal.throwIfAborted();
     const text = await host.generate(
       `work-${id}`,

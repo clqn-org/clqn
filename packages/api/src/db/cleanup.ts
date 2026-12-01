@@ -27,6 +27,18 @@ export async function cleanupDatabase(db: WorkspaceDb) {
         returning 1
       ) select count(*)::integer as count from removed
     `);
-    return { events: events!.count, deliveries: deliveries!.count, revisions: revisions!.count };
+    // Files of messages older than 90 days. Their names stay in chat; agents skip files that are gone.
+    const [attachments] = await tx.execute<{ count: number }>(sql`
+      with removed as (
+        delete from chat_attachments a using chat_messages m
+        where m.id = a.message_id and m.created_at < now() - interval '90 days' returning 1
+      ) select count(*)::integer as count from removed
+    `);
+    return {
+      events: events!.count,
+      deliveries: deliveries!.count,
+      revisions: revisions!.count,
+      attachments: attachments!.count,
+    };
   });
 }

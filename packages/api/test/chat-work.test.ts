@@ -357,4 +357,36 @@ test('PostgreSQL: routed work gives its worker the request’s and clarification
     runs[0]?.attachments?.map(({ name }) => name),
     ['screen.png', 'spec.pdf'],
   );
+  // The active host reads any file with its lease; without it, only its own tasks' files.
+  const [first] = runs[0]!.attachments!;
+  assert.equal((await chat(host.token, `/attachments/${first!.id}?lease=${lease}`)).status, 200);
+  assert.equal((await chat(host.token, `/attachments/${first!.id}?lease=${randomUUID()}`)).status, 409);
+
+  // When the router asks first, the pieces of the answer keep the held request's files.
+  const vague = {
+    id: randomUUID(),
+    text: 'Fix the layout in [Image #1]',
+    attachments: [file('layout.png', 'image/png')],
+  };
+  assert.equal((await chat(leader.token, '/messages', vague)).status, 201);
+  const routing = await inbox();
+  const ask = { action: 'clarify', text: 'Which page?', pickId: routing.pickId };
+  assert.equal((await chat(host.token, `/messages/${vague.id}/route?lease=${lease}`, ask)).status, 200);
+  const settings = { id: randomUUID(), text: 'Settings', replyTo: vague.id };
+  assert.equal((await chat(leader.token, '/messages', settings)).status, 201);
+  const reply = await inbox();
+  assert.equal(reply.next?.id, settings.id);
+  const split = {
+    action: 'start',
+    work: [{ title: 'Layout', description: 'Fix the settings layout.' }],
+    pickId: reply.pickId,
+  };
+  assert.equal((await chat(host.token, `/messages/${settings.id}/route?lease=${lease}`, split)).status, 200);
+  // Ready work is oldest first; the earlier Footer piece is still waiting.
+  const layout = (await read(chat(leader.token, '/state'), chatStateSchema)).work!.ready.at(-1)!;
+  const planned = await inbox(layout);
+  assert.deepEqual(
+    planned.messages.find(({ id }) => id === layout)?.attachments?.map(({ name }) => name),
+    ['layout.png'],
+  );
 });

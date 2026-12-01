@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { chatAttachmentLimit } from '@clqn/shared';
 import { agentCommand, agentOutput } from '../src/agent-session.js';
-import { clipboardImage, droppedPaths, readAttachment } from '../src/attachments.js';
+import { clipboardImage, droppedPaths, filesExist, readAttachment } from '../src/attachments.js';
 
 test('dropped files paste as paths, quoted or escaped, and other text stays text', () => {
   assert.deepEqual(droppedPaths('/Users/me/My\\ Shot.png '), ['/Users/me/My Shot.png']);
@@ -32,6 +32,9 @@ test('attachments read images and PDFs up to the size limit', async (t) => {
     data: Buffer.from('pdf').toString('base64'),
   });
   await assert.rejects(readAttachment(join(directory, 'gone.png')), /gone\.png was not found/);
+  // A pasted path to a file that isn't here stays text.
+  assert.equal(await filesExist([pdf]), true);
+  assert.equal(await filesExist([pdf, join(directory, 'gone.png')]), false);
   const empty = join(directory, 'empty.png');
   await writeFile(empty, '');
   await assert.rejects(readAttachment(empty), /empty/);

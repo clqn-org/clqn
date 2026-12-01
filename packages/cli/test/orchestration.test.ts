@@ -374,7 +374,10 @@ test('the router and planner see images attached to their messages; PDFs only by
             workItem: { id, title: 'Screen', status: 'queued' },
           }
         : { next: request, pickId: randomUUID(), messages: [request], work: [] },
-    chatAttachment: async (_clan: string, id: string) => {
+    chatAttachment: async (_clan: string, id: string, signal?: AbortSignal, lease?: string) => {
+      // Downloads stop with the turn and use the host's lease.
+      assert.ok(signal instanceof AbortSignal);
+      assert.equal(lease, host.leaseId);
       downloads.push(id);
       return { ...image, data: 'cG5n' };
     },

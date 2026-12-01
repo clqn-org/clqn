@@ -249,8 +249,14 @@ export function createChatRoutes(db: WorkspaceDb) {
     const actor = c.get('user');
     const clanId = c.req.param('clanId')!;
     const id = uuid(c.req.param('id'));
-    await requireClan(db, actor, clanId);
-    return c.json(await chatAttachment(db, clanId, id));
+    const leaseId = leaseQuery(c);
+    // Members of the chat read any file. The active host reads them to plan; a worker only its task's.
+    if (!actor.agentId) {
+      await requireClan(db, actor, clanId);
+      await requireChatMember(db, clanId, actor.id);
+    } else if (leaseId) await db.transaction((tx) => requireChatLease(tx, actor, clanId, c.get('tokenHash'), leaseId));
+    else await requireClan(db, actor, clanId);
+    return c.json(await chatAttachment(db, clanId, id, actor.agentId && !leaseId ? actor.agentId : undefined));
   });
   app.get('/host/backups', async (c) => {
     const actor = c.get('user');

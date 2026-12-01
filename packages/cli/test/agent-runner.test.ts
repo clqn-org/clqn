@@ -1936,12 +1936,16 @@ test('a worker gets the task’s attachments in a private folder outside its wor
     transitionTask: async () => ({}),
     task: async () => ({ id: taskId, description: 'Build the screen' }),
     reportChatUsage: async () => ({ ok: true }),
-    chatAttachment: async (_clan: string, id: string) => ({
-      ...files[id]!,
-      id,
-      size: 3,
-      data: Buffer.from(files[id]!.text).toString('base64'),
-    }),
+    chatAttachment: async (_clan: string, id: string) => {
+      // Cleanup removed this one. The worker starts with the rest.
+      if (!files[id]) throw new ApiError(404, 'NOT_FOUND', 'Attachment not found');
+      return {
+        ...files[id]!,
+        id,
+        size: 3,
+        data: Buffer.from(files[id]!.text).toString('base64'),
+      };
+    },
   } as unknown as ClqnClient;
   const runner = startAgentRunner({
     api,
@@ -1967,12 +1971,15 @@ test('a worker gets the task’s attachments in a private folder outside its wor
           taskId,
           status: 'queued',
           tokens: null,
-          attachments: Object.entries(files).map(([id, { name, type }]) => ({
-            id,
-            name,
-            type: type as 'image/png',
-            size: 3,
-          })),
+          attachments: [
+            ...Object.entries(files).map(([id, { name, type }]) => ({
+              id,
+              name,
+              type: type as 'image/png',
+              size: 3,
+            })),
+            { id: randomUUID(), name: 'gone.png', type: 'image/png' as const, size: 3 },
+          ],
         },
       ],
     }),
@@ -1986,6 +1993,7 @@ test('a worker gets the task’s attachments in a private folder outside its wor
   await until(() => worker.child.input.includes(pdf));
   assert.ok(worker.child.input.includes(image));
   assert.equal(await readFile(pdf, 'utf8'), 'pdf');
+  assert.doesNotMatch(worker.child.input, /gone\.png/);
   worker.child.finish(0, '');
   await until(() => !existsSync(folder));
   await runner.stop();

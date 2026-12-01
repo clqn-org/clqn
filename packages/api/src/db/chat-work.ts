@@ -155,7 +155,13 @@ export async function routeChatMessage(
     return chatAcknowledged;
   }
 
+  // A message that answers the router's clarifying question resolves the request it held.
+  const target = message.replyTo ? await getMessage(db, clanId, message.replyTo) : undefined;
+  const held = target && !target.workId && target.status === 'clarification' ? target : undefined;
+
   if (body.action === 'start') {
+    // Each piece carries the request's files and the answer's, for its planner and worker.
+    const files = [...(held?.attachments ?? []), ...(message.attachments ?? [])];
     await db.insert(chatMessages).values(
       body.work.map(({ title, description }, index): typeof chatMessages.$inferInsert => {
         const workId = randomUUID();
@@ -171,8 +177,7 @@ export async function routeChatMessage(
           workId,
           workTitle: title,
           workPosition: index + 1,
-          // Each piece carries the request's files, for its planner and worker.
-          attachments: message.attachments,
+          attachments: files.length ? files : null,
         };
       }),
     );
@@ -188,10 +193,7 @@ export async function routeChatMessage(
       .where(eq(chatMessages.id, id));
   }
 
-  if (message.replyTo) {
-    const target = await getMessage(db, clanId, message.replyTo);
-    if (!target.workId && target.status === 'clarification') await setStatus(db, target.id, 'handled');
-  }
+  if (held) await setStatus(db, held.id, 'handled');
   await markDecided(db, id);
   return chatAcknowledged;
 }
