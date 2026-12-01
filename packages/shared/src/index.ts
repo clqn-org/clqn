@@ -26,6 +26,7 @@ import {
   type ChatRouteRequest,
   type ChatSettings,
   type ChatUsage,
+  chatAttachmentFileSchema,
   chatBackupsInputSchema,
   chatBackupsSchema,
   chatDecisionRequestSchema,
@@ -174,6 +175,14 @@ export class ApiError extends Error {
 }
 
 // Both adapters use this client; collaboration rules belong on the API server.
+// Old attachments may have been removed by cleanup. Callers skip those files.
+export function missingAsUndefined<T>(pending: Promise<T>): Promise<T | undefined> {
+  return pending.catch((error: unknown) => {
+    if (error instanceof ApiError && error.status === 404) return undefined;
+    throw error;
+  });
+}
+
 export class ClqnClient {
   private readonly baseUrl: URL;
   constructor(
@@ -193,10 +202,16 @@ export class ClqnClient {
       throw new Error('Authenticated requests require HTTPS except on loopback');
     }
   }
-  private async request<T>(path: string, schema: z.ZodType<T>, body?: unknown, signal?: AbortSignal): Promise<T> {
+  private async request<T>(
+    path: string,
+    schema: z.ZodType<T>,
+    body?: unknown,
+    signal?: AbortSignal,
+    timeout = 10_000,
+  ): Promise<T> {
     const response = await fetch(new URL(path, this.baseUrl), {
       method: body === undefined ? 'GET' : 'POST',
-      signal: signal ? AbortSignal.any([AbortSignal.timeout(10_000), signal]) : AbortSignal.timeout(10_000),
+      signal: signal ? AbortSignal.any([AbortSignal.timeout(timeout), signal]) : AbortSignal.timeout(timeout),
       redirect: 'error',
       headers: {
         accept: 'application/json',
@@ -269,8 +284,22 @@ export class ClqnClient {
   chatHistory(clanId: string, before: number, signal?: AbortSignal) {
     return this.request(`${this.chatPath(clanId)}/history?before=${before}`, chatHistorySchema, undefined, signal);
   }
+  // Attachments can take a while to upload on a slow connection.
   sendChat(clanId: string, message: SendChat, signal?: AbortSignal) {
-    return this.request(`${this.chatPath(clanId)}/messages`, chatMessageSchema, sendChatSchema.parse(message), signal);
+    const body = sendChatSchema.parse(message);
+    const timeout = body.attachments ? 120_000 : undefined;
+    return this.request(`${this.chatPath(clanId)}/messages`, chatMessageSchema, body, signal, timeout);
+  }
+  // Chat members download any attachment. The orchestrator host passes its lease; a worker reads its task's files.
+  chatAttachment(clanId: string, id: string, signal?: AbortSignal, leaseId?: string) {
+    const query = leaseId ? `?lease=${encodeURIComponent(leaseId)}` : '';
+    return this.request(
+      `${this.chatPath(clanId)}/attachments/${encodeURIComponent(id)}${query}`,
+      chatAttachmentFileSchema,
+      undefined,
+      signal,
+      120_000,
+    );
   }
   chatBackups(clanId: string) {
     return this.request(`${this.chatPath(clanId)}/host/backups`, chatBackupsSchema);

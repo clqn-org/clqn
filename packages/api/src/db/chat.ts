@@ -1,10 +1,11 @@
-import type { ChatMessage, ChatSettings } from '@clqn/shared';
+import type { ChatAttachment, ChatMessage, ChatSettings } from '@clqn/shared';
 import { sql } from 'drizzle-orm';
 import {
   bigint,
   bigserial,
   boolean,
   check,
+  customType,
   foreignKey,
   index,
   integer,
@@ -87,6 +88,8 @@ export type ChatProposal = {
   estimatedTokens: number;
   model?: string | null;
   taskId?: string;
+  // Files the worker gets from the member messages of this work.
+  attachments?: ChatAttachment[];
 };
 
 export const chatMessages = pgTable(
@@ -120,6 +123,7 @@ export const chatMessages = pgTable(
     // When the orchestrator last took this message from its inbox to handle it next.
     pickedAt: timestamp('picked_at', { withTimezone: true }),
     pickId: uuid('pick_id'),
+    attachments: jsonb('attachments').$type<ChatAttachment[]>(),
   },
   (table) => [
     index('chat_messages_history_idx').on(table.clanId, table.sequence),
@@ -143,4 +147,25 @@ export const chatTokenHours = pgTable(
     tokens: bigint('tokens', { mode: 'number' }).notNull(),
   },
   (table) => [primaryKey({ columns: [table.clanId, table.hour] })],
+);
+
+const bytea = customType<{ data: Buffer }>({ dataType: () => 'bytea' });
+
+// File contents stay out of chat_messages so history reads only their names.
+export const chatAttachments = pgTable(
+  'chat_attachments',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    clanId: uuid('clan_id')
+      .notNull()
+      .references(() => chats.clanId, { onDelete: 'cascade' }),
+    messageId: uuid('message_id')
+      .notNull()
+      .references(() => chatMessages.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    type: text('type').$type<ChatAttachment['type']>().notNull(),
+    size: integer('size').notNull(),
+    data: bytea('data').notNull(),
+  },
+  (table) => [index('chat_attachments_message_idx').on(table.messageId)],
 );

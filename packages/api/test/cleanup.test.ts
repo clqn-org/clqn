@@ -22,6 +22,15 @@ test('PostgreSQL: cleanup prunes expired history across clans and preserves curr
     await sql`insert into github_deliveries (binding_id, delivery_id, received_at)
       values (${link!.id}, ${randomUUID()}, now() - interval '31 days'),
         (${link!.id}, ${randomUUID()}, now() - interval '29 days')`;
+    await sql`insert into chats (clan_id, host_id) values (${clanId}, ${userId})`;
+    for (const age of ['91 days', '89 days']) {
+      const [message] =
+        await sql`insert into chat_messages (id, clan_id, author_id, author, role, text, status, created_at)
+        values (${randomUUID()}, ${clanId}, ${userId}, 'Member', 'member', '[Image #1]', 'handled', now() - ${age}::interval)
+        returning id`;
+      await sql`insert into chat_attachments (clan_id, message_id, name, type, size, data)
+        values (${clanId}, ${message!.id}, 'shot.png', 'image/png', 3, 'png'::bytea)`;
+    }
     await sql`insert into context_entries (clan_id, key, text, revision, updated_at)
       values (${clanId}, 'notes', 'Current', 105, now())`;
     await sql`insert into context_revisions (clan_id, key, text, revision, updated_at)
@@ -31,6 +40,7 @@ test('PostgreSQL: cleanup prunes expired history across clans and preserves curr
   assert.ok(result.events >= 2);
   assert.ok(result.deliveries >= 2);
   assert.ok(result.revisions >= 10);
+  assert.ok(result.attachments >= 2);
   for (const clanId of clans) {
     const [events] = await sql`select count(*)::integer as n from events where clan_id = ${clanId}`;
     assert.equal(events!.n, 1);
@@ -42,6 +52,8 @@ test('PostgreSQL: cleanup prunes expired history across clans and preserves curr
     assert.deepEqual(history, { n: 100, first: 6, last: 105 });
     const [current] = await sql`select text, revision from context_entries where clan_id = ${clanId}`;
     assert.deepEqual(current, { text: 'Current', revision: 105 });
+    const [files] = await sql`select count(*)::integer as n from chat_attachments where clan_id = ${clanId}`;
+    assert.equal(files!.n, 1);
   }
-  assert.deepEqual(await cleanupDatabase(db), { events: 0, deliveries: 0, revisions: 0 });
+  assert.deepEqual(await cleanupDatabase(db), { events: 0, deliveries: 0, revisions: 0, attachments: 0 });
 });

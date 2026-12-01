@@ -346,3 +346,59 @@ test('a continuation keeps the task and previous worker and forwards the chosen 
   assert.equal(submitted[0]?.workerId, workerId);
   assert.equal(submitted[0]?.model, model);
 });
+
+test('the router and planner see images attached to their messages; PDFs only by name', async () => {
+  const clanId = randomUUID();
+  const image = { id: randomUUID(), name: 'screen.png', type: 'image/png' as const, size: 3 };
+  const pdf = { id: randomUUID(), name: 'spec.pdf', type: 'application/pdf' as const, size: 3 };
+  const request = { ...message(randomUUID(), 'What is [Image #1]? See [PDF #2: spec.pdf]'), attachments: [image, pdf] };
+  const workId = randomUUID();
+  const downloads: string[] = [];
+  const seen: { name: string; prompt: string; images: unknown }[] = [];
+  const tasks: Promise<void>[] = [];
+  const coordinator = createOrchestration(
+    clanId,
+    () => 0,
+    () => {},
+    (task) => tasks.push(task),
+    () => 4 * 1024 ** 3,
+  );
+  const workItem = { ...message(workId, 'Describe the screen'), role: 'orchestrator' as const, attachments: [image] };
+  const api = {
+    chatInbox: async (_clan: string, _lease: string, id?: string) =>
+      id
+        ? {
+            next: workItem,
+            pickId: randomUUID(),
+            messages: [workItem],
+            workItem: { id, title: 'Screen', status: 'queued' },
+          }
+        : { next: request, pickId: randomUUID(), messages: [request], work: [] },
+    chatAttachment: async (_clan: string, id: string, signal?: AbortSignal, lease?: string) => {
+      // Downloads stop with the turn and use the host's lease.
+      assert.ok(signal instanceof AbortSignal);
+      assert.equal(lease, host.leaseId);
+      downloads.push(id);
+      return { ...image, data: 'cG5n' };
+    },
+    routeChat: async () => ({ ok: true }),
+    decideChat: async () => ({ status: 'handled', blocker: null }),
+    listAgents: async () => ({ agents: [] }),
+  } as unknown as ClqnClient;
+  const host = {
+    api,
+    leaseId: randomUUID(),
+    active: () => true,
+    generate: async (name: string, _rules: string, prompt: string, _signal: AbortSignal, images?: unknown) => {
+      seen.push({ name, prompt, images });
+      return JSON.stringify({ action: 'reply', text: 'A login screen.' });
+    },
+  };
+  coordinator.update({ pending: request.id, ready: [] }, [], host, null);
+  await Promise.all(tasks);
+  coordinator.update({ pending: null, ready: [workId] }, [], host, null);
+  await Promise.all(tasks);
+  assert.deepEqual(downloads, [image.id, image.id]);
+  for (const turn of seen) assert.deepEqual(turn.images, [{ type: 'image/png', data: 'cG5n' }]);
+  assert.match(seen[0]!.prompt, /spec\.pdf/);
+});

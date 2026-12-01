@@ -189,6 +189,11 @@ interface AgentCommandOptions {
   // Rules added to the system (Claude Code) or developer (Codex) instructions, so they hold for every turn.
   instructions?: string | undefined;
   provider?: WorkerSource | undefined;
+  // Workers only: the folder of files attached to the task. Codex sandboxes can already read it.
+  attachments?: string | undefined;
+  // Planning turns with images. Codex gets the files; Claude Code reads one JSON user message from stdin.
+  images?: string[] | undefined;
+  jsonInput?: boolean | undefined;
 }
 
 interface McpCommand {
@@ -255,6 +260,8 @@ function codexExecArgs(options: AgentCommandOptions, commands: WorkerCommands, m
     ...(options.model ? ['-m', options.model] : []),
     ...(options.instructions ? ['-c', `developer_instructions=${JSON.stringify(options.instructions)}`] : []),
     ...codexMcpArgs(mcp),
+    // With =, each flag takes exactly one file, so the prompt's - is not read as an image.
+    ...(options.images?.map((image) => `--image=${image}`) ?? []),
     '-',
   ];
 }
@@ -269,7 +276,7 @@ function claudeArgs(
   const orchestrator = options.role === 'orchestrator';
   return [
     '--print',
-    ...(live
+    ...(live || options.jsonInput
       ? ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
       : ['--output-format', 'json']),
     ...(options.instructions ? ['--append-system-prompt', options.instructions] : []),
@@ -290,6 +297,8 @@ function claudeArgs(
     // worktree (git metadata included, hooks and config excluded) and the network is limited to the npm
     // registry. npm's cache moves out of ~/.npm, which the sandbox blocks, into a directory it may write.
     ...(commands === 'sandboxed' ? ['--settings', JSON.stringify(workerSandbox), '--add-dir', npmCache] : []),
+    // Attached files stay outside the worktree, so they are never committed.
+    ...(options.attachments ? ['--add-dir', options.attachments] : []),
     '--permission-mode',
     commands === 'unrestricted' ? 'bypassPermissions' : orchestrator ? 'default' : 'acceptEdits',
     ...(mcp ? ['--allowedTools', 'mcp__clqn'] : []),
@@ -343,7 +352,7 @@ export function agentOutput(runtime: Runtime, stdout: string): { tokens: number;
   let tokens = 0;
   let text: string | undefined;
   let error: string | undefined;
-  for (const line of runtime === 'codex' ? stdout.split('\n') : [stdout]) {
+  for (const line of stdout.split('\n')) {
     let event: Json;
     try {
       event = object(JSON.parse(line));
@@ -353,6 +362,8 @@ export function agentOutput(runtime: Runtime, stdout: string): { tokens: number;
     // Tokens count everything but cache reads: each API call resends the whole conversation, mostly from the
     // cache, so adding cache reads would count the same context again on every call. See docs/chat.md.
     if (runtime === 'claude') {
+      // With JSON input, Claude Code prints an event per line; its final result has the run's totals.
+      if (event.type !== undefined && event.type !== 'result') continue;
       // Claude Code reports usage summed over the run.
       const usage = object(event.usage);
       tokens = count(usage.input_tokens, usage.cache_creation_input_tokens, usage.output_tokens);

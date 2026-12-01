@@ -283,3 +283,110 @@ test('PostgreSQL: independent chat work, clarification, and follow-ups to the ac
     200,
   );
 });
+
+test('PostgreSQL: routed work gives its worker the request’s and clarification’s attachments', { skip }, async (t) => {
+  const { connection, user } = await database(t);
+  const leader = await user();
+  const clan = await connection.store.createClan(leader.user.id, 'Routed attachments');
+  const host = await connection.store.registerAgent(leader.user, clan.id, 'Host', 'orchestrator');
+  const worker = await connection.store.registerAgent(leader.user, clan.id, 'Worker');
+  const app = createApp(connection.store, connection.db);
+  const lease = randomUUID();
+  const chat = (token: string, path: string, body?: object) =>
+    app.request(`/v1/clans/${clan.id}/chat${path}`, {
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
+    });
+  const inbox = (workId?: string) =>
+    read(chat(host.token, `/inbox?lease=${lease}${workId ? `&work=${workId}` : ''}`, {}), chatInboxSchema);
+  const file = (name: string, type: string) => ({ name, type, data: Buffer.from(name).toString('base64') });
+  assert.equal((await chat(leader.token, '/join', defaultChatSettings)).status, 200);
+  assert.equal((await chat(host.token, '/host/heartbeat', { leaseId: lease })).status, 200);
+
+  const original = {
+    id: randomUUID(),
+    text: 'Build [Image #1] and fix the footer',
+    attachments: [file('screen.png', 'image/png')],
+  };
+  assert.equal((await chat(leader.token, '/messages', original)).status, 201);
+  const parent = await inbox();
+  assert.deepEqual(
+    parent.next?.attachments?.map(({ name }) => name),
+    ['screen.png'],
+  );
+  const start = {
+    action: 'start',
+    work: [
+      { title: 'Screen', description: 'Build the screen.' },
+      { title: 'Footer', description: 'Fix the footer.' },
+    ],
+    pickId: parent.pickId,
+  };
+  assert.equal((await chat(host.token, `/messages/${original.id}/route?lease=${lease}`, start)).status, 200);
+  const [screen] = (await read(chat(leader.token, '/state'), chatStateSchema)).work!.ready;
+  const asked = await inbox(screen);
+  // Each split piece carries the request's files for its planner.
+  assert.deepEqual(
+    asked.messages.find(({ id }) => id === screen)?.attachments?.map(({ name }) => name),
+    ['screen.png'],
+  );
+  const clarify = { action: 'clarify', text: 'Which framework?', pickId: asked.pickId };
+  assert.equal((await chat(host.token, `/messages/${screen}/decision?lease=${lease}`, clarify)).status, 200);
+  const answer = {
+    id: randomUUID(),
+    text: 'React, per [PDF #1: spec.pdf]',
+    replyTo: screen,
+    attachments: [file('spec.pdf', 'application/pdf')],
+  };
+  assert.equal((await chat(leader.token, '/messages', answer)).status, 201);
+  const answered = await inbox(screen);
+  assert.equal(answered.next?.id, answer.id);
+  const delegate = {
+    action: 'delegate',
+    title: 'Build the screen',
+    description: 'Build the screen in React from screen.png and spec.pdf.',
+    workerId: worker.agent.id,
+    estimatedTokens: 100,
+    pickId: answered.pickId,
+  };
+  const decided = await chat(host.token, `/messages/${answer.id}/decision?lease=${lease}`, delegate);
+  assert.equal(decided.status, 200, await decided.clone().text());
+  assert.equal((await chat(leader.token, `/messages/${screen}/approval`, { approve: true })).status, 200);
+  const { runs } = await read(chat(leader.token, '/state'), chatStateSchema);
+  assert.deepEqual(
+    runs[0]?.attachments?.map(({ name }) => name),
+    ['screen.png', 'spec.pdf'],
+  );
+  // The active host reads any file with its lease; without it, only its own tasks' files.
+  const [first] = runs[0]!.attachments!;
+  assert.equal((await chat(host.token, `/attachments/${first!.id}?lease=${lease}`)).status, 200);
+  assert.equal((await chat(host.token, `/attachments/${first!.id}?lease=${randomUUID()}`)).status, 409);
+
+  // When the router asks first, the pieces of the answer keep the held request's files.
+  const vague = {
+    id: randomUUID(),
+    text: 'Fix the layout in [Image #1]',
+    attachments: [file('layout.png', 'image/png')],
+  };
+  assert.equal((await chat(leader.token, '/messages', vague)).status, 201);
+  const routing = await inbox();
+  const ask = { action: 'clarify', text: 'Which page?', pickId: routing.pickId };
+  assert.equal((await chat(host.token, `/messages/${vague.id}/route?lease=${lease}`, ask)).status, 200);
+  const settings = { id: randomUUID(), text: 'Settings', replyTo: vague.id };
+  assert.equal((await chat(leader.token, '/messages', settings)).status, 201);
+  const reply = await inbox();
+  assert.equal(reply.next?.id, settings.id);
+  const split = {
+    action: 'start',
+    work: [{ title: 'Layout', description: 'Fix the settings layout.' }],
+    pickId: reply.pickId,
+  };
+  assert.equal((await chat(host.token, `/messages/${settings.id}/route?lease=${lease}`, split)).status, 200);
+  // Ready work is oldest first; the earlier Footer piece is still waiting.
+  const layout = (await read(chat(leader.token, '/state'), chatStateSchema)).work!.ready.at(-1)!;
+  const planned = await inbox(layout);
+  assert.deepEqual(
+    planned.messages.find(({ id }) => id === layout)?.attachments?.map(({ name }) => name),
+    ['layout.png'],
+  );
+});

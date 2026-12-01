@@ -7,9 +7,9 @@ import {
   requiresWorkerModelCapability,
   type SendChat,
 } from '@clqn/shared';
-import { and, eq, isNotNull, lt, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 import { appendEvent, type WorkspaceDb } from '../lib/access.js';
-import { type ChatProposal, chatMembers, chatMessages, chats, chatTokenHours } from './chat.js';
+import { type ChatProposal, chatAttachments, chatMembers, chatMessages, chats, chatTokenHours } from './chat.js';
 import {
   chatTokenRetention,
   chatUsage,
@@ -86,15 +86,24 @@ export async function sendChat(db: WorkspaceDb, actor: Actor, clanId: string, bo
     if (target.role !== 'member' && !workQuestion) throw conflict('Choose a message awaiting clarification');
     workId = target.workId;
   }
+  const { attachments: files, ...fields } = body;
+  const uploads = (files ?? []).map(({ name, type, data }) => {
+    const bytes = Buffer.from(data, 'base64');
+    return { id: randomUUID(), name, type, size: bytes.length, data: bytes };
+  });
   const message = await addChatMessage(db, {
-    ...body,
+    ...fields,
     authorId: actor.id,
     author: actor.email,
     role: 'member',
     clanId,
     status: 'queued',
     workId,
+    attachments: uploads.length ? uploads.map(({ data: _data, ...attachment }) => attachment) : null,
   });
+  // A retried send finds the message already saved with the first attempt's files, under other IDs.
+  if (uploads.length && message.attachments?.[0]?.id === uploads[0]!.id)
+    await db.insert(chatAttachments).values(uploads.map((upload) => ({ ...upload, clanId, messageId: message.id })));
   if (message.force && message.status === 'queued' && !message.workId) {
     // Invalidate the current ordinary turn's decision before the host sees the forced message.
     await db
@@ -273,6 +282,29 @@ async function assignChatTask(
   });
 }
 
+// Files for a delegation: the given messages', plus those of every message in the work. Work pieces carry their
+// request's files.
+async function workAttachments(db: WorkspaceDb, clanId: string, workId: string | null, ids: (string | undefined)[]) {
+  const rows = await db
+    .select({ attachments: chatMessages.attachments })
+    .from(chatMessages)
+    .where(
+      and(
+        messageScope(clanId),
+        isNotNull(chatMessages.attachments),
+        or(
+          inArray(
+            chatMessages.id,
+            ids.filter((id) => id !== undefined),
+          ),
+          workId ? or(eq(chatMessages.id, workId), eq(chatMessages.workId, workId)) : undefined,
+        ),
+      ),
+    )
+    .orderBy(asc(chatMessages.sequence));
+  return rows.flatMap(({ attachments }) => attachments ?? []);
+}
+
 export async function decideChat(
   db: WorkspaceDb,
   actor: Actor,
@@ -329,12 +361,14 @@ export async function decideChat(
         if (pending) throw conflict('This work already has a continuation awaiting approval');
       }
     }
+    const attachments = await workAttachments(db, clanId, workId, [message.id, held?.id]);
     const proposal: ChatProposal = {
       title: body.title,
       description: body.description,
       estimatedTokens: body.estimatedTokens,
       model,
       ...(body.taskId ? { taskId: body.taskId } : {}),
+      ...(attachments.length ? { attachments } : {}),
     };
     await db
       .update(chatMessages)
