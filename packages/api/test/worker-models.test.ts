@@ -190,11 +190,11 @@ test('PostgreSQL: the owner can cancel exactly one queued delegation and release
   assert.equal((await cancel(host.token)).status, 403);
   assert.equal((await cancel(workerToken)).status, 403);
   assert.equal((await cancel(member.token, randomUUID())).status, 409);
-  assert.deepEqual((await state()).usage, { tokens: 0, reserved: 50, agents: 1 });
+  assert.deepEqual((await state()).usage, { tokens: 0, reserved: 50, agents: 1, snapshot: true });
   assert.equal((await cancel(member.token)).status, 200);
   assert.equal((await cancel(member.token)).status, 200);
   const released = await state();
-  assert.deepEqual(released.usage, { tokens: 0, reserved: 0, agents: 0 });
+  assert.deepEqual(released.usage, { tokens: 0, reserved: 0, agents: 0, snapshot: true });
   assert.equal(released.runs[0]?.status, 'released');
   assert.equal(released.runs[0]?.canCancel, undefined);
   const [events] =

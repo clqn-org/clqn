@@ -158,17 +158,24 @@ export function createChatRoutes(db: WorkspaceDb) {
     const actor = c.get('user');
     const clanId = c.req.param('clanId')!;
     requirePersonal(actor);
-    const membership = await requireClan(db, actor, clanId);
-    const member = await requireChatMember(db, clanId, actor.id);
-    const [identity, history, activity, usage, mergeQueue, priority, work] = await Promise.all([
-      chatIdentity(db, clanId, actor.id),
-      chatHistory(db, clanId),
-      chatActivity(db, clanId, actor),
-      chatUsage(db, clanId, actor.id),
-      membership.role === 'leader' ? chatMergeQueue(db, clanId) : undefined,
-      forcePending(db, clanId),
-      chatWorkState(db, clanId),
-    ]);
+    // One snapshot, so each run's tokens agree with the usage total. Workers reconcile their reports against both.
+    const { membership, member, identity, history, activity, usage, mergeQueue, priority, work } = await db.transaction(
+      async (tx) => {
+        const membership = await requireClan(tx, actor, clanId);
+        const member = await requireChatMember(tx, clanId, actor.id);
+        const [identity, history, activity, usage, mergeQueue, priority, work] = await Promise.all([
+          chatIdentity(tx, clanId, actor.id),
+          chatHistory(tx, clanId),
+          chatActivity(tx, clanId, actor),
+          chatUsage(tx, clanId, actor.id),
+          membership.role === 'leader' ? chatMergeQueue(tx, clanId) : undefined,
+          forcePending(tx, clanId),
+          chatWorkState(tx, clanId),
+        ]);
+        return { membership, member, identity, history, activity, usage, mergeQueue, priority, work };
+      },
+      { isolationLevel: 'repeatable read', accessMode: 'read only' },
+    );
     const safeNumber = (value: bigint) => Math.min(Number(value), Number.MAX_SAFE_INTEGER);
     return c.json({
       session: { clan: identity.clan, host: identity.host! },
@@ -184,7 +191,12 @@ export function createChatRoutes(db: WorkspaceDb) {
       forcePending: priority,
       work,
       ...(mergeQueue ? { mergeQueue } : {}),
-      usage: { tokens: safeNumber(usage.tokens), reserved: safeNumber(usage.reserved), agents: usage.agents },
+      usage: {
+        tokens: safeNumber(usage.tokens),
+        reserved: safeNumber(usage.reserved),
+        agents: usage.agents,
+        snapshot: true,
+      },
     });
   });
   app.get('/history', async (c) => {

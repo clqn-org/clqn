@@ -811,7 +811,10 @@ test('a worker that spends past the member’s token limit is stopped and its us
 });
 
 // Two workers under a 1,000-token limit with 800 tokens already reported. The first finishes after 150 tokens.
-async function twoWorkersNearLimit(t: TestContext) {
+// With holdReport, the response to its usage report stays in flight until deliver is called.
+async function twoWorkersNearLimit(t: TestContext, holdReport = false) {
+  let deliver: () => void = () => undefined;
+  const delivered = holdReport ? new Promise<void>((resolve) => (deliver = resolve)) : Promise.resolve();
   const f = await fixture(t);
   const workerId = randomUUID();
   const first = randomUUID();
@@ -830,6 +833,7 @@ async function twoWorkersNearLimit(t: TestContext) {
     // The receipt carries the member's total after the report.
     reportChatUsage: async (_clan: string, _id: string, usage: ChatUsage) => {
       reports.push(usage);
+      await delivered;
       return { ok: true, usage: { tokens: 800 + usage.tokens } };
     },
     chatFollowups: async (_clan: string, _id: string, after: number) => ({ messages: [], next: after }),
@@ -856,10 +860,10 @@ async function twoWorkersNearLimit(t: TestContext) {
     tokens,
   });
   const runs = [run(first, 'First fix', null), run(second, 'Second fix', null)];
-  const state = (tokens: number, tokenLimit: number, firstTokens: number | null) =>
+  const state = (tokens: number, tokenLimit: number, firstTokens: number | null, snapshot?: boolean) =>
     chatState({
       settings: { approval: 'automatic', tokenLimit, agentLimit: null, allowedModels: null, commands: 'sandboxed' },
-      usage: { tokens, reserved: 0, agents: 2 },
+      usage: { tokens, reserved: 0, agents: 2, ...(snapshot ? { snapshot } : {}) },
       orchestration: { activeHost: 'leader@example.com', backup: false, eligible: false },
       work: { pending: null, ready: [] },
       runs: [{ ...runs[0]!, tokens: firstTokens }, runs[1]!],
@@ -878,9 +882,9 @@ async function twoWorkersNearLimit(t: TestContext) {
   a.stdout.write(
     `${JSON.stringify({ type: 'result', result: 'Done', user_message_uuids: [start.uuid], usage: { input_tokens: 150 } })}\n`,
   );
-  await until(() => transitions.get(first)?.length === 2);
+  await until(() => (holdReport ? reports.length === 1 : transitions.get(first)?.length === 2));
   assert.deepEqual(reports, [{ tokens: 150, result: { id: reports[0]!.result!.id, text: 'Done' } }]);
-  return { runner, second: b, call, state, transitions, secondId: second };
+  return { runner, second: b, call, state, transitions, secondId: second, deliver };
 }
 
 test('a finished worker’s usage counts against the limit until chat state includes it', async (t) => {
@@ -904,6 +908,102 @@ test('running workers are rechecked when chat state or the limit changes', async
   assert.equal(second.killed, false, '950 + 40 is within the limit');
   runner.update(state(950, 980, null));
   await until(() => second.killed);
+});
+
+test('a report still in flight never stops a worker on a total that may already include it', async (t) => {
+  const { runner, second, call, state, deliver } = await twoWorkersNearLimit(t, true);
+  call(second, 'msg_b', 40);
+  // An older server read this total and the first task's row separately. The 950 may already include the first
+  // worker's 150, so it is not added again to stop the second worker at an actual 990.
+  runner.update(state(950, 1000, null));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(second.killed, false);
+  // The receipt shows the 950 includes it, so only a lower limit stops the worker.
+  deliver();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  runner.update(state(950, 1000, null));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(second.killed, false);
+  runner.update(state(950, 980, null));
+  await until(() => second.killed);
+});
+
+test('a report still in flight counts when one snapshot shows the task without it', async (t) => {
+  const { runner, second, call, state, deliver } = await twoWorkersNearLimit(t, true);
+  t.after(deliver);
+  runner.update(state(800, 1000, null, true));
+  // The snapshot's task row lacks the first worker's 150, so its total does too: 800 + 150 + 100 is over.
+  call(second, 'msg_b', 100);
+  await until(() => second.killed);
+});
+
+test('a run whose budget runs out while it is claimed waits, then starts when the limit is raised', async (t) => {
+  const f = await fixture(t);
+  const workerId = randomUUID();
+  const taskId = randomUUID();
+  await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'claude' });
+  const transitions: string[] = [];
+  let claim: () => void = () => undefined;
+  const api = {
+    whoami: async () => ({ id: userId, email: 'member@example.com' }),
+    listAgents: async () => ({ agents: [agent(workerId, 'worker')] }),
+  } as unknown as ClqnClient;
+  const workerApi = {
+    transitionTask: async (_clan: string, _id: string, action: string) => {
+      transitions.push(action);
+      if (action === 'claim') await new Promise<void>((resolve) => (claim = resolve));
+    },
+    task: async () => ({ id: taskId, description: 'Claimed task' }),
+    reportChatUsage: async () => ({ ok: true }),
+    chatFollowups: async (_clan: string, _id: string, after: number) => ({ messages: [], next: after }),
+  } as unknown as ClqnClient;
+  const runner = startAgentRunner({
+    api,
+    server,
+    clanId,
+    project: f.directory,
+    spawn: f.spawn,
+    runtimes: async () => ['claude'],
+    agentClient: () => workerApi,
+    workspace: async () => f.directory,
+  });
+  t.after(() => runner.stop());
+  const state = (tokens: number, tokenLimit: number) =>
+    chatState({
+      settings: { approval: 'automatic', tokenLimit, agentLimit: null, allowedModels: null, commands: 'sandboxed' },
+      usage: { tokens, reserved: 0, agents: 1, snapshot: true },
+      orchestration: { activeHost: 'leader@example.com', backup: false, eligible: false },
+      work: { pending: null, ready: [] },
+      runs: [
+        {
+          messageId: randomUUID(),
+          title: 'Claimed fix',
+          worker: 'Claude Code',
+          workerId,
+          estimatedTokens: 1,
+          taskId,
+          status: 'queued',
+          tokens: null,
+        },
+      ],
+    });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+  runner.update(state(900, 1000));
+  await until(() => transitions.length === 1);
+  // The budget runs out while the claim is in flight.
+  runner.update(state(1000, 1000));
+  claim();
+  await settle();
+  assert.equal(f.spawned.length, 0);
+  assert.match(runner.status() ?? '', /Claimed fix waiting · token limit reached/);
+  runner.update(state(1050, 1000));
+  await settle();
+  assert.equal(f.spawned.length, 0, 'no agent starts or receives its prompt past the limit');
+  // It stays claimed, and starts once the limit is raised.
+  runner.update(state(1050, 2000));
+  await until(() => f.spawned[0]?.child.input.includes('Claimed task') ?? false);
+  assert.deepEqual(transitions, ['claim']);
+  assert.doesNotMatch(runner.status() ?? '', /waiting/);
 });
 
 test('an approved run waits while the member’s token limit is used up, before and while its worktree opens', async (t) => {

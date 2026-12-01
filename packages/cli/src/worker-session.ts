@@ -384,8 +384,9 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
     const limited = () => fail('Stopped at your token limit');
     options.limit?.addEventListener('abort', limited, { once: true });
     child.once('close', () => options.limit?.removeEventListener('abort', limited));
-    session.start(prompt);
+    // A run stopped before it starts never receives its prompt.
     if (options.limit?.aborted) limited();
+    else session.start(prompt);
     void check();
   });
 }

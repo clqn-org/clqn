@@ -204,7 +204,13 @@ export const chatStateSchema = chatHistorySchema.extend({
   forcePending: z.object({ id: z.uuid(), processing: z.boolean() }).nullable().optional(),
   work: z.object({ pending: z.uuid().nullable(), ready: z.array(z.uuid()) }).optional(),
   running: z.number().int().nonnegative(),
-  usage: z.object({ tokens: tokenCount, reserved: tokenCount, agents: z.number().int().nonnegative() }),
+  usage: z.object({
+    tokens: tokenCount,
+    reserved: tokenCount,
+    agents: z.number().int().nonnegative(),
+    // True when runs and usage come from one database snapshot. Older servers omit it.
+    snapshot: z.boolean().optional(),
+  }),
 });
 export type ChatState = z.infer<typeof chatStateSchema>;
 // Recent chat plus the one queued message to handle now (null when the queue is empty).

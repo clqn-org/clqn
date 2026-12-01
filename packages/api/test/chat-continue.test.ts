@@ -84,7 +84,7 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   assert.equal(retried.status, 'queued');
   assert.equal(retried.tokens, 30);
   assert.equal(retried.estimatedTokens, 42);
-  assert.deepEqual((await state()).usage, { tokens: 30, reserved: 12, agents: 1 });
+  assert.deepEqual((await state()).usage, { tokens: 30, reserved: 12, agents: 1, snapshot: true });
   assert.equal(
     taskSchema.parse(await (await request(member.token, task)).json()).description,
     'Do: Finish the feature',
@@ -112,7 +112,7 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   assert.equal((await report(head, null)).status, 200);
   assert.equal((await request(leader.token, `${task}/merge-approval`, { headSha: head, approved: true })).status, 200);
   assert.equal((await state(leader.token)).mergeQueue?.length, 1);
-  assert.deepEqual((await state()).usage, { tokens: 50, reserved: 0, agents: 0 });
+  assert.deepEqual((await state()).usage, { tokens: 50, reserved: 0, agents: 0, snapshot: true });
 
   const followUp = await approved('Address review', { taskId });
   const continued = taskSchema.parse(await (await request(member.token, task)).json());
@@ -123,7 +123,7 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   assert.equal(continued.repository?.prNumber, prNumber);
   assert.equal(continued.repository?.mergeApproval, undefined);
   assert.deepEqual((await state(leader.token)).mergeQueue, []);
-  assert.deepEqual((await state()).usage, { tokens: 50, reserved: 12, agents: 1 });
+  assert.deepEqual((await state()).usage, { tokens: 50, reserved: 12, agents: 1, snapshot: true });
   assert.equal((await run(followUp))?.status, 'queued');
   assert.equal((await request(worker.token, `${task}/claim`, { messageId: followUp })).status, 200);
   assert.equal((await state()).running, 1);

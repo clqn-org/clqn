@@ -62,12 +62,22 @@ interface Connection {
   provider?: WorkerSource | undefined;
   models?: string[];
 }
+// A finished run's usage, counted until the chat state includes it. tokens is the task's total and delta what
+// the run added. receipt is the member's total the server returned with the report, once one comes back.
+interface Report {
+  tokens: number;
+  delta: number;
+  receipt?: number;
+}
+
 // A worker running on this machine. tokens is what this run has spent and not yet handed to a report.
 interface WorkerJob {
   messageId: string;
   since: number;
   child?: ChildProcess;
   stopped: boolean;
+  // Set once the run passes its last budget check, right before it starts.
+  started?: boolean;
   tokens: number;
   limit: AbortController;
 }
@@ -413,9 +423,13 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   const modelClaims = new Map<string, number>();
   // Workers running on this machine, by task.
   const workers = new Map<string, WorkerJob>();
-  // A finished run's usage, counted until the chat state includes it. tokens is the task's total and delta what
-  // this run added. receipt is the member's total the server returned with the report, once one succeeds.
-  const reported = new Map<string, { tokens: number; delta: number; receipt?: number }>();
+  const reported = new Map<string, Report>();
+  // Claimed runs waiting for token budget, woken by each chat state and by stops.
+  const budgetWaiters = new Set<() => void>();
+  const wakeBudgetWaiters = () => {
+    for (const wake of budgetWaiters) wake();
+    budgetWaiters.clear();
+  };
   const publicationRetry = new Map<string, number>();
   const publicationAbort = new AbortController();
   let connections: Awaited<ReturnType<typeof prepare>> | undefined;
@@ -465,11 +479,13 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       updates?: WorkerUpdates | undefined;
       overLimit?: ((tokens: number) => boolean) | undefined;
       limit?: AbortSignal | undefined;
+      // Awaited right before the agent starts. False cancels the launch.
+      ready?: (() => Promise<boolean>) | undefined;
       // A worker's job can be stopped while the log opens.
       job?: { stopped: boolean; child?: ChildProcess };
     } = {},
   ) {
-    const { model, commands, instructions, signal, updates, overLimit, limit, job } = launchOptions;
+    const { model, commands, instructions, signal, updates, overLimit, limit, ready, job } = launchOptions;
     const provider = connection.provider;
     const command = agentCommand(connection.runtime, connection.path, {
       project: cwd,
@@ -481,7 +497,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       provider,
     });
     const log = await openLog(name, role, cwd);
-    if (stopped || job?.stopped || signal?.aborted) {
+    if (stopped || job?.stopped || signal?.aborted || (ready && !(await ready()))) {
       log.end();
       return { ok: false, output: { tokens: 0 } };
     }
@@ -812,7 +828,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             claimed = true;
             return;
           }
-          if (job.limit.signal.aborted || !tokensLeft()) {
+          if (!tokensLeft()) {
             // Try again once the limit is raised or reported usage changes.
             attempted.delete(run.messageId);
             return;
@@ -821,6 +837,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           claimed = true;
           if (retryingModelClaim && problem?.startsWith(`${run.title} · `)) problem = undefined;
           if (stopped || job.stopped) return;
+          // Releasing would drop the assignment, so a claimed run waits for budget instead, through its launch.
           const { ok, output } = await launch(
             `worker-${run.taskId}`,
             connection,
@@ -836,6 +853,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
                 return overTokenLimit();
               },
               limit: job.limit.signal,
+              ready: () => waitForBudget(job, run.title),
               job,
             },
           );
@@ -867,7 +885,8 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           if (usage.tokens > earlier) {
             // An earlier run of this task may still be uncounted too.
             const previous = reported.get(run.taskId);
-            const delta = usage.tokens - earlier + (previous && !counted(run.taskId, previous) ? previous.delta : 0);
+            const uncounted = previous && reconcile(run.taskId, previous) !== 'counted';
+            const delta = usage.tokens - earlier + (uncounted ? previous.delta : 0);
             reported.set(run.taskId, { tokens: usage.tokens, delta });
           }
           job.tokens = 0;
@@ -906,37 +925,53 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     if (entry && receipt?.usage && usage.tokens >= entry.tokens) entry.receipt = receipt.usage.tokens;
   }
 
-  // Whether the latest chat state includes a finished run's usage. Reports are serialized, so a state whose
-  // total reaches the report's receipt includes it. Without a receipt, from an older server or a report that has
-  // not gone through, only the task's own row can show it.
-  function counted(taskId: string, entry: { tokens: number; receipt?: number }) {
-    if (entry.receipt !== undefined) return (latest?.usage.tokens ?? 0) >= entry.receipt;
+  // Whether the latest chat state includes a finished run's usage. Reports are serialized, so a total that
+  // reaches the report's receipt includes it. Before the receipt arrives, the task's row decides only when it and
+  // the total come from one snapshot; otherwise a stale row may sit beside a total that already counts the run.
+  function reconcile(taskId: string, entry: Report): 'counted' | 'uncounted' | 'unknown' {
+    const total = latest?.usage.tokens ?? 0;
+    if (entry.receipt !== undefined) return total >= entry.receipt ? 'counted' : 'uncounted';
     const run = latest?.runs.find((candidate) => candidate.taskId === taskId);
-    return (run?.tokens ?? 0) >= entry.tokens;
+    if (run && (run.tokens ?? 0) >= entry.tokens) return 'counted';
+    return run && latest?.usage.snapshot ? 'uncounted' : 'unknown';
   }
 
   // The member's usage: the latest chat state plus what this machine's workers spent that it does not include.
-  // Admission checks the planner's estimate. This checks what workers actually spend, so one run cannot go far
-  // past the limit, and no new run starts once it is reached.
-  function spent() {
+  // Usage that may already be in the state counts toward starting a run, which can wait, but not toward stopping
+  // one, which cannot be undone.
+  function spent(includeUnknown: boolean) {
     let tokens = latest?.usage.tokens ?? 0;
     for (const [taskId, entry] of reported) {
-      if (counted(taskId, entry)) reported.delete(taskId);
-      else tokens += entry.delta;
+      const state = reconcile(taskId, entry);
+      if (state === 'counted') reported.delete(taskId);
+      else if (state === 'uncounted' || includeUnknown) tokens += entry.delta;
     }
     for (const job of workers.values()) tokens += job.tokens;
     return tokens;
   }
 
+  // Admission checks the planner's estimate. These check what workers actually spend, so one run cannot go far
+  // past the limit, and no run starts once it is reached.
   const tokenLimit = () => latest?.settings.tokenLimit ?? undefined;
   const overTokenLimit = () => {
     const limit = tokenLimit();
-    return limit !== undefined && spent() > limit;
+    return limit !== undefined && spent(false) > limit;
   };
   const tokensLeft = () => {
     const limit = tokenLimit();
-    return limit === undefined || spent() < limit;
+    return limit === undefined || spent(true) < limit;
   };
+
+  async function waitForBudget(job: WorkerJob, title: string) {
+    const waiting = `${title} waiting · token limit reached`;
+    while (!stopped && !job.stopped && !tokensLeft()) {
+      problem = waiting;
+      await new Promise<void>((resolve) => budgetWaiters.add(resolve));
+    }
+    if (problem === waiting) problem = undefined;
+    job.started = !stopped && !job.stopped;
+    return job.started;
+  }
 
   function stoppable() {
     const result = new Map<string, number | undefined>();
@@ -962,6 +997,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     if (!job || (messageId && job.messageId !== messageId)) return `${title} is no longer running`;
     if (!job.stopped) {
       job.stopped = true;
+      wakeBudgetWaiters();
       const child = job.child;
       if (child) {
         child.kill('SIGTERM');
@@ -974,8 +1010,10 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   function update(state: ChatState) {
     if (stopped) return;
     latest = state;
-    // New usage or a lower limit can put running workers over it between their own usage events.
-    if (workers.size && overTokenLimit()) for (const job of workers.values()) job.limit.abort();
+    // New usage or a lower limit can put running workers over it between their own usage events. Runs not yet
+    // started wait for budget instead.
+    if (workers.size && overTokenLimit()) for (const job of workers.values()) if (job.started) job.limit.abort();
+    wakeBudgetWaiters();
     const hosting = canHost(state, backupEnabled ?? false);
     const backup = state.orchestration?.backup ?? false;
     const hostChanged = connections && (connections.hosting !== hosting || connections.backup !== backup);
@@ -1135,6 +1173,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     async stop() {
       if (stopped) return;
       stopped = true;
+      wakeBudgetWaiters();
       publicationAbort.abort();
       stopHosting();
       killAll();

@@ -218,6 +218,26 @@ test('a worker stops when other usage puts the member over the token limit', asy
   assert.deepEqual(output, { tokens: 50, error: 'Stopped at your token limit' });
 });
 
+test('a worker stopped before it starts never receives its prompt', async () => {
+  const worker = new Worker();
+  const limit = new AbortController();
+  limit.abort();
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    updates: async (after) => ({ messages: [], next: after }),
+    limit: limit.signal,
+  });
+  worker.kill();
+  const { ok, output } = await result;
+  assert.equal(ok, false);
+  assert.deepEqual(output, { tokens: 0, error: 'Stopped at your token limit' });
+  assert.deepEqual(worker.input, []);
+});
+
 test('Codex steers the active turn and retries a late follow-up in the same thread', async () => {
   const worker = new Worker();
   const update = { id: randomUUID(), sequence: 1, text: 'Cover a second test case' };
