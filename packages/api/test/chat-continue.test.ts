@@ -59,7 +59,10 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   const taskId = (await run(first))!.taskId;
   const task = `/tasks/${taskId}`;
   assert.equal((await request(worker.token, `${task}/claim`, {})).status, 200);
-  assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 30 })).status, 200);
+  const firstReport = await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 30 });
+  assert.equal(firstReport.status, 200);
+  // The receipt carries the member's total including this report.
+  assert.deepEqual(await firstReport.json(), { ok: true, usage: { tokens: 30 } });
 
   // Continuing needs the task to be stopped or in review, and its own worker.
   const busy = await delegate('Too early', { taskId });
@@ -94,7 +97,9 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   assert.equal((await request(worker.token, `${task}/claim`, { messageId: first })).status, 409);
   assert.equal((await request(worker.token, `${task}/claim`, { messageId: retry })).status, 200);
   assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 20 })).status, 409);
-  assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 50 })).status, 200);
+  const secondReport = await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 50 });
+  assert.equal(secondReport.status, 200);
+  assert.deepEqual(await secondReport.json(), { ok: true, usage: { tokens: 50 } });
 
   // Publish, then follow up on the open pull request.
   const repository = { slug, branch: `clqn/task-${taskId}`, baseBranch: 'main', baseSha: 'a'.repeat(40) };

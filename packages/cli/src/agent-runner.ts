@@ -62,13 +62,12 @@ interface Connection {
   provider?: WorkerSource | undefined;
   models?: string[];
 }
-// A worker running on this machine. tokens is what this run has spent, on top of the task's earlier total.
+// A worker running on this machine. tokens is what this run has spent and not yet handed to a report.
 interface WorkerJob {
   messageId: string;
   since: number;
   child?: ChildProcess;
   stopped: boolean;
-  earlier: number;
   tokens: number;
   limit: AbortController;
 }
@@ -414,9 +413,9 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   const modelClaims = new Map<string, number>();
   // Workers running on this machine, by task.
   const workers = new Map<string, WorkerJob>();
-  // Usage a finished worker reported, kept until the chat state includes it. base is the task's server total
-  // when the run started, and usage the member's total when it finished, for a task the state no longer lists.
-  const reported = new Map<string, { tokens: number; base: number; usage: number }>();
+  // A finished run's usage, counted until the chat state includes it. tokens is the task's total and delta what
+  // this run added. receipt is the member's total the server returned with the report, once one succeeds.
+  const reported = new Map<string, { tokens: number; delta: number; receipt?: number }>();
   const publicationRetry = new Map<string, number>();
   const publicationAbort = new AbortController();
   let connections: Awaited<ReturnType<typeof prepare>> | undefined;
@@ -723,7 +722,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             throw new Error('The worker no longer owns this task');
           const { repository, headSha, repoPath, startHeadSha } = pending;
           const usage = { ...pending.usage, tokens: Math.max(pending.usage.tokens, run.tokens ?? 0) };
-          const reported = await api.reportChatUsage(clanId, taskId, usage).then(
+          const reported = await reportUsage(api, taskId, usage).then(
             () => true,
             () => false,
           );
@@ -764,7 +763,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             url = recorded.repository?.prUrl ?? null;
             if (!url) throw new Error('The pull request has not been recorded yet');
           }
-          if (!reported) await api.reportChatUsage(clanId, taskId, usage);
+          if (!reported) await reportUsage(api, taskId, usage);
           await api.reportChatUsage(clanId, taskId, {
             tokens: usage.tokens,
             result: { id: pending.linkMessageId, text: `Pull request for ${title}\n${url}` },
@@ -787,12 +786,10 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     const retryingModelClaim = modelClaims.delete(run.messageId);
     // A continued task carries its earlier usage; this run adds to it. Its last run may not be counted yet.
     const earlier = Math.max(run.tokens ?? 0, reported.get(run.taskId)?.tokens ?? 0);
-    reported.delete(run.taskId);
     const job: WorkerJob = {
       messageId: run.messageId,
       since: now(),
       stopped: false,
-      earlier,
       tokens: 0,
       limit: new AbortController(),
     };
@@ -805,11 +802,24 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         let finished = false;
         let pending: PendingPublication | undefined;
         try {
+          // Open the worktree before claiming, so a budget used up meanwhile leaves the run queued and assigned.
+          const task = await api.task(clanId, run.taskId);
+          const { path: cwd, source } = await taskWorkspace(options, run.taskId, task.repository);
+          if (stopped) return;
+          if (job.stopped) {
+            // A member's stop releases the run, as it would once claimed, so the orchestrator can continue it.
+            await api.transitionTask(clanId, run.taskId, 'claim', run.messageId);
+            claimed = true;
+            return;
+          }
+          if (job.limit.signal.aborted || !tokensLeft()) {
+            // Try again once the limit is raised or reported usage changes.
+            attempted.delete(run.messageId);
+            return;
+          }
           await api.transitionTask(clanId, run.taskId, 'claim', run.messageId);
           claimed = true;
           if (retryingModelClaim && problem?.startsWith(`${run.title} · `)) problem = undefined;
-          const task = await api.task(clanId, run.taskId);
-          const { path: cwd, source } = await taskWorkspace(options, run.taskId, task.repository);
           if (stopped || job.stopped) return;
           const { ok, output } = await launch(
             `worker-${run.taskId}`,
@@ -854,10 +864,15 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             finished = true;
           }
           // Count this run until the chat state includes it, even while its publication reports it later.
-          if (usage.tokens > earlier)
-            reported.set(run.taskId, { tokens: usage.tokens, base: earlier, usage: latest?.usage.tokens ?? 0 });
+          if (usage.tokens > earlier) {
+            // An earlier run of this task may still be uncounted too.
+            const previous = reported.get(run.taskId);
+            const delta = usage.tokens - earlier + (previous && !counted(run.taskId, previous) ? previous.delta : 0);
+            reported.set(run.taskId, { tokens: usage.tokens, delta });
+          }
+          job.tokens = 0;
           if (!pending && (usage.tokens > earlier || usage.result))
-            await api.reportChatUsage(clanId, run.taskId, usage).catch(() => undefined);
+            await reportUsage(api, run.taskId, usage).catch(() => undefined);
           if (job.stopped && !stopped) problem = `${run.title} stopped · ask the orchestrator to continue it`;
           else if (!ok && !stopped && !problem?.startsWith('Install'))
             problem = `${run.title} failed · ${output.error ?? `see ${join(configDirectory(), 'logs', `worker-${run.taskId}.log`)}`}`;
@@ -885,30 +900,43 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     );
   }
 
-  // A task's usage on this machine that the latest chat state does not include yet. For a task the state no
-  // longer lists, the member's total growing since the report stands in for the task's own total.
-  function uncounted(taskId: string, tokens: number, base: number, usage?: number) {
-    const run = latest?.runs.find((candidate) => candidate.taskId === taskId);
-    const counted = run
-      ? (run.tokens ?? 0)
-      : base + (usage === undefined ? 0 : Math.max(0, (latest?.usage.tokens ?? 0) - usage));
-    return Math.max(0, tokens - counted);
+  async function reportUsage(api: ClqnClient, taskId: string, usage: ChatUsage) {
+    const receipt = await api.reportChatUsage(options.clanId, taskId, usage);
+    const entry = reported.get(taskId);
+    if (entry && receipt?.usage && usage.tokens >= entry.tokens) entry.receipt = receipt.usage.tokens;
   }
 
-  // Admission checks the planner's estimate. This checks what running workers actually spend, against the
-  // member's current limit, so one run cannot go far past it.
-  function overTokenLimit() {
+  // Whether the latest chat state includes a finished run's usage. Reports are serialized, so a state whose
+  // total reaches the report's receipt includes it. Without a receipt, from an older server or a report that has
+  // not gone through, only the task's own row can show it.
+  function counted(taskId: string, entry: { tokens: number; receipt?: number }) {
+    if (entry.receipt !== undefined) return (latest?.usage.tokens ?? 0) >= entry.receipt;
+    const run = latest?.runs.find((candidate) => candidate.taskId === taskId);
+    return (run?.tokens ?? 0) >= entry.tokens;
+  }
+
+  // The member's usage: the latest chat state plus what this machine's workers spent that it does not include.
+  // Admission checks the planner's estimate. This checks what workers actually spend, so one run cannot go far
+  // past the limit, and no new run starts once it is reached.
+  function spent() {
     let tokens = latest?.usage.tokens ?? 0;
     for (const [taskId, entry] of reported) {
-      const extra = uncounted(taskId, entry.tokens, entry.base, entry.usage);
-      if (extra) tokens += extra;
-      else reported.delete(taskId);
+      if (counted(taskId, entry)) reported.delete(taskId);
+      else tokens += entry.delta;
     }
-    for (const [taskId, job] of workers)
-      if (!reported.has(taskId)) tokens += uncounted(taskId, job.earlier + job.tokens, job.earlier);
-    const limit = latest?.settings.tokenLimit;
-    return limit !== null && limit !== undefined && tokens > limit;
+    for (const job of workers.values()) tokens += job.tokens;
+    return tokens;
   }
+
+  const tokenLimit = () => latest?.settings.tokenLimit ?? undefined;
+  const overTokenLimit = () => {
+    const limit = tokenLimit();
+    return limit !== undefined && spent() > limit;
+  };
+  const tokensLeft = () => {
+    const limit = tokenLimit();
+    return limit === undefined || spent() < limit;
+  };
 
   function stoppable() {
     const result = new Map<string, number | undefined>();
@@ -1010,6 +1038,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         modelEnabled &&
         workers.size < limit &&
         !attempted.has(run.messageId) &&
+        tokensLeft() &&
         now() >= (modelClaims.get(run.messageId) ?? -Infinity) &&
         !workers.has(run.taskId)
       )

@@ -827,7 +827,11 @@ async function twoWorkersNearLimit(t: TestContext) {
     transitionTask: async (_clan: string, id: string, action: string) =>
       transitions.set(id, [...(transitions.get(id) ?? []), action]),
     task: async (_clan: string, id: string) => ({ id, description: id === first ? 'First task' : 'Second task' }),
-    reportChatUsage: async (_clan: string, _id: string, usage: ChatUsage) => reports.push(usage),
+    // The receipt carries the member's total after the report.
+    reportChatUsage: async (_clan: string, _id: string, usage: ChatUsage) => {
+      reports.push(usage);
+      return { ok: true, usage: { tokens: 800 + usage.tokens } };
+    },
     chatFollowups: async (_clan: string, _id: string, after: number) => ({ messages: [], next: after }),
   } as unknown as ClqnClient;
   const runner = startAgentRunner({
@@ -893,12 +897,84 @@ test('running workers are rechecked when chat state or the limit changes', async
   call(second, 'msg_b', 40);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(second.killed, false, '800 + 150 + 40 is within the limit');
-  // The state now includes the first worker's 150, which must not count twice.
-  runner.update(state(950, 1000, 150));
+  // The member total now includes the first worker's 150, though its task row is still stale. It must not count
+  // twice.
+  runner.update(state(950, 1000, null));
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(second.killed, false, '950 + 40 is within the limit');
-  runner.update(state(950, 980, 150));
+  runner.update(state(950, 980, null));
   await until(() => second.killed);
+});
+
+test('an approved run waits while the member’s token limit is used up, before and while its worktree opens', async (t) => {
+  const f = await fixture(t);
+  const workerId = randomUUID();
+  const taskId = randomUUID();
+  await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'claude' });
+  const transitions: string[] = [];
+  let opened = 0;
+  let open: () => void = () => undefined;
+  const api = {
+    whoami: async () => ({ id: userId, email: 'member@example.com' }),
+    listAgents: async () => ({ agents: [agent(workerId, 'worker')] }),
+  } as unknown as ClqnClient;
+  const workerApi = {
+    transitionTask: async (_clan: string, _id: string, action: string) => transitions.push(action),
+    task: async () => ({ id: taskId, description: 'Queued task' }),
+    reportChatUsage: async () => ({ ok: true }),
+    chatFollowups: async (_clan: string, _id: string, after: number) => ({ messages: [], next: after }),
+  } as unknown as ClqnClient;
+  const runner = startAgentRunner({
+    api,
+    server,
+    clanId,
+    project: f.directory,
+    spawn: f.spawn,
+    runtimes: async () => ['claude'],
+    agentClient: () => workerApi,
+    workspace: async () => {
+      opened++;
+      if (opened === 1) await new Promise<void>((resolve) => (open = resolve));
+      return f.directory;
+    },
+  });
+  t.after(() => runner.stop());
+  const state = (tokens: number, tokenLimit: number) =>
+    chatState({
+      settings: { approval: 'automatic', tokenLimit, agentLimit: null, allowedModels: null, commands: 'sandboxed' },
+      usage: { tokens, reserved: 0, agents: 0 },
+      orchestration: { activeHost: 'leader@example.com', backup: false, eligible: false },
+      work: { pending: null, ready: [] },
+      runs: [
+        {
+          messageId: randomUUID(),
+          title: 'Queued fix',
+          worker: 'Claude Code',
+          workerId,
+          estimatedTokens: 1,
+          taskId,
+          status: 'queued',
+          tokens: null,
+        },
+      ],
+    });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+  // Usage is already past the limit, so the run is not claimed.
+  runner.update(state(1050, 1000));
+  await settle();
+  assert.equal(opened, 0);
+  // Within the limit, the worktree opens. The limit is used up before it finishes, so the run stays queued.
+  runner.update(state(900, 1000));
+  await until(() => opened === 1);
+  runner.update(state(1000, 1000));
+  open();
+  await settle();
+  assert.deepEqual(transitions, []);
+  assert.equal(f.spawned.length, 0);
+  // Raising the limit starts it.
+  runner.update(state(1000, 2000));
+  await until(() => f.spawned.length === 1);
+  assert.deepEqual(transitions, ['claim']);
 });
 
 test('a finished provider worker reuses its PR after a failed report and a restart with the provider disabled', async (t) => {
