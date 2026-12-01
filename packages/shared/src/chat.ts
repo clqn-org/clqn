@@ -116,6 +116,13 @@ export const chatUsageSchema = z
   .object({ tokens: tokenCount, result: z.object({ id: z.uuid(), text: chatText }).strict().optional() })
   .strict();
 export type ChatUsage = z.infer<typeof chatUsageSchema>;
+// The member's reported total right after this report. Reports are serialized, so a chat state whose usage
+// reaches it includes the report. Older servers omit it.
+export const chatUsageReceiptSchema = z.object({
+  ok: z.literal(true),
+  usage: z.object({ tokens: tokenCount }).optional(),
+});
+export type ChatUsageReceipt = z.infer<typeof chatUsageReceiptSchema>;
 export const chatMessageStatusSchema = z.enum(['queued', 'handled', 'clarification', 'approval', 'declined']);
 export const chatMessageSchema = z.object({
   id: z.uuid(),
@@ -197,7 +204,13 @@ export const chatStateSchema = chatHistorySchema.extend({
   forcePending: z.object({ id: z.uuid(), processing: z.boolean() }).nullable().optional(),
   work: z.object({ pending: z.uuid().nullable(), ready: z.array(z.uuid()) }).optional(),
   running: z.number().int().nonnegative(),
-  usage: z.object({ tokens: tokenCount, reserved: tokenCount, agents: z.number().int().nonnegative() }),
+  usage: z.object({
+    tokens: tokenCount,
+    reserved: tokenCount,
+    agents: z.number().int().nonnegative(),
+    // True when runs and usage come from one database snapshot. Older servers omit it.
+    snapshot: z.boolean().optional(),
+  }),
 });
 export type ChatState = z.infer<typeof chatStateSchema>;
 // Recent chat plus the one queued message to handle now (null when the queue is empty).

@@ -460,7 +460,7 @@ export async function cancelQueuedChatRun(
 export async function reportChat(db: WorkspaceDb, actor: Actor, clanId: string, taskId: string, usage: ChatUsage) {
   if (!actor.agentId) throw new ApiError(403, 'FORBIDDEN', 'The assigned worker credential is required');
   const [row] = await db
-    .select({ message: chatMessages, name: agents.name, owner: tasks.ownerAgentId })
+    .select({ message: chatMessages, name: agents.name, owner: tasks.ownerAgentId, userId: agents.ownerId })
     .from(chatMessages)
     .innerJoin(tasks, eq(tasks.id, chatMessages.taskId))
     .innerJoin(agents, eq(agents.id, chatMessages.workerId))
@@ -496,7 +496,9 @@ export async function reportChat(db: WorkspaceDb, actor: Actor, clanId: string, 
       workId: row.message.workId,
     });
   }
-  return chatAcknowledged;
+  // The caller holds the session lock, so no other report lands between this read and the commit.
+  const { tokens } = await chatUsage(db, clanId, row.userId);
+  return { ...chatAcknowledged, usage: { tokens: Math.min(Number(tokens), Number.MAX_SAFE_INTEGER) } };
 }
 
 export async function requireChatClaim(
@@ -526,6 +528,12 @@ export async function requireChatClaim(
       'MODEL_NOT_ALLOWED',
       'This task’s approved model is no longer allowed by the worker’s owner',
     );
+}
+
+// The task's chat approval. A continuation moves the task to its new approval, so an older one no longer matches.
+export async function requireCurrentDelegation(db: WorkspaceDb, taskId: string, messageId: string) {
+  const [row] = await db.select({ id: chatMessages.id }).from(chatMessages).where(eq(chatMessages.taskId, taskId));
+  if (row?.id !== messageId) throw conflict('This delegation is no longer the current approval');
 }
 
 export async function isChatTask(db: WorkspaceDb, taskId: string) {

@@ -195,7 +195,7 @@ test('PostgreSQL: shared chat, held work, owner approvals, and competing delegat
   assert.equal((await chat(winner.token, usage, changedResult)).status, 409);
   assert.equal((await request(winner.token, `/tasks/${run.taskId}/complete`, {})).status, 200);
   active = await state(member.token);
-  assert.deepEqual(active.usage, { tokens: 20, reserved: 0, agents: 0 });
+  assert.deepEqual(active.usage, { tokens: 20, reserved: 0, agents: 0, snapshot: true });
   const metrics = await chat(host.token, '/metrics?window=24h');
   assert.equal(metrics.status, 200);
   const trend = chatMetricsSchema.parse(await metrics.json()).tokens;
@@ -225,7 +225,7 @@ test('PostgreSQL: shared chat, held work, owner approvals, and competing delegat
   });
   assert.deepEqual(await (await delegate(fits, worker.agent.id, 80)).json(), { status: 'handled', blocker: null });
   const queued = await state(member.token);
-  assert.deepEqual(queued.usage, { tokens: 20, reserved: 80, agents: 1 });
+  assert.deepEqual(queued.usage, { tokens: 20, reserved: 80, agents: 1, snapshot: true });
   const queuedTask = queued.runs.find(({ messageId }) => messageId === fits.id)!.taskId;
   const changed = await send(host.token, 'Hold the small task until we agree on the scope');
   assert.equal(
@@ -233,7 +233,7 @@ test('PostgreSQL: shared chat, held work, owner approvals, and competing delegat
     200,
   );
   assert.equal((await request(worker.token, `/tasks/${queuedTask}/claim`, { messageId: fits.id })).status, 409);
-  assert.deepEqual((await state(member.token)).usage, { tokens: 20, reserved: 0, agents: 0 });
+  assert.deepEqual((await state(member.token)).usage, { tokens: 20, reserved: 0, agents: 0, snapshot: true });
   assert.equal((await approve(member.token, tooLarge, false)).status, 200);
 
   // Model limits come from the worker owner's chat settings and are rechecked when the owner approves.

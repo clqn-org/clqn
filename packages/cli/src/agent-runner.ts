@@ -62,6 +62,27 @@ interface Connection {
   provider?: WorkerSource | undefined;
   models?: string[];
 }
+// A finished run's usage, counted until the chat state includes it. tokens is the task's total and delta what
+// the run added. receipt is the member's total the server returned with the report, once one comes back.
+interface Report {
+  tokens: number;
+  delta: number;
+  receipt?: number;
+}
+
+// A worker running on this machine. tokens is what this run has spent and not yet handed to a report.
+interface WorkerJob {
+  messageId: string;
+  since: number;
+  child?: ChildProcess;
+  stopped: boolean;
+  // Set once the run passes its last budget check, right before it starts.
+  started?: boolean;
+  // Set when the claim was released or its approval replaced while the run waited. Its cleanup leaves the task alone.
+  withdrawn?: boolean;
+  tokens: number;
+  limit: AbortController;
+}
 interface HostLease {
   id: string;
   connection: Connection;
@@ -403,7 +424,14 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   const attempted = new Set<string>();
   const modelClaims = new Map<string, number>();
   // Workers running on this machine, by task.
-  const workers = new Map<string, { messageId: string; since: number; child?: ChildProcess; stopped: boolean }>();
+  const workers = new Map<string, WorkerJob>();
+  const reported = new Map<string, Report>();
+  // Claimed runs waiting for token budget, woken by each chat state and by stops.
+  const budgetWaiters = new Set<() => void>();
+  const wakeBudgetWaiters = () => {
+    for (const wake of budgetWaiters) wake();
+    budgetWaiters.clear();
+  };
   const publicationRetry = new Map<string, number>();
   const publicationAbort = new AbortController();
   let connections: Awaited<ReturnType<typeof prepare>> | undefined;
@@ -451,11 +479,15 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       instructions?: string;
       signal?: AbortSignal;
       updates?: WorkerUpdates | undefined;
+      overLimit?: ((tokens: number) => boolean) | undefined;
+      limit?: AbortSignal | undefined;
+      // Awaited right before the agent starts. False cancels the launch.
+      ready?: (() => Promise<boolean>) | undefined;
       // A worker's job can be stopped while the log opens.
       job?: { stopped: boolean; child?: ChildProcess };
     } = {},
   ) {
-    const { model, commands, instructions, signal, updates, job } = launchOptions;
+    const { model, commands, instructions, signal, updates, overLimit, limit, ready, job } = launchOptions;
     const provider = connection.provider;
     const command = agentCommand(connection.runtime, connection.path, {
       project: cwd,
@@ -467,7 +499,14 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       provider,
     });
     const log = await openLog(name, role, cwd);
-    if (stopped || job?.stopped || signal?.aborted) {
+    let go = !(stopped || job?.stopped || signal?.aborted);
+    try {
+      if (go && ready) go = await ready();
+    } catch (error) {
+      log.end();
+      throw error;
+    }
+    if (!go) {
       log.end();
       return { ok: false, output: { tokens: 0 } };
     }
@@ -487,6 +526,8 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           model,
           commands,
           provider,
+          overLimit,
+          limit,
         });
         log.write(`\n--- exit ${result.ok ? 'completed' : (result.output.error ?? 'session failed')}\n`);
         return result;
@@ -706,7 +747,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             throw new Error('The worker no longer owns this task');
           const { repository, headSha, repoPath, startHeadSha } = pending;
           const usage = { ...pending.usage, tokens: Math.max(pending.usage.tokens, run.tokens ?? 0) };
-          const reported = await api.reportChatUsage(clanId, taskId, usage).then(
+          const reported = await reportUsage(api, taskId, usage).then(
             () => true,
             () => false,
           );
@@ -747,7 +788,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             url = recorded.repository?.prUrl ?? null;
             if (!url) throw new Error('The pull request has not been recorded yet');
           }
-          if (!reported) await api.reportChatUsage(clanId, taskId, usage);
+          if (!reported) await reportUsage(api, taskId, usage);
           await api.reportChatUsage(clanId, taskId, {
             tokens: usage.tokens,
             result: { id: pending.linkMessageId, text: `Pull request for ${title}\n${url}` },
@@ -768,28 +809,47 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     if (connection.provider && choice?.source !== connection.provider) return;
     attempted.add(run.messageId);
     const retryingModelClaim = modelClaims.delete(run.messageId);
-    const job: { messageId: string; since: number; child?: ChildProcess; stopped: boolean } = {
+    // A continued task carries its earlier usage; this run adds to it. Its last run may not be counted yet.
+    const earlier = Math.max(run.tokens ?? 0, reported.get(run.taskId)?.tokens ?? 0);
+    const job: WorkerJob = {
       messageId: run.messageId,
       since: now(),
       stopped: false,
+      tokens: 0,
+      limit: new AbortController(),
     };
     workers.set(run.taskId, job);
     const { clanId } = options;
     const api = agentClient(options, connection.profile);
-    // A continued task carries its earlier usage; this run adds to it.
-    const earlier = run.tokens ?? 0;
     track(
       (async () => {
         let claimed = false;
+        let preparing = true;
         let finished = false;
         let pending: PendingPublication | undefined;
         try {
+          // Open the worktree before claiming, so a budget used up meanwhile leaves the run queued and assigned.
+          const task = await api.task(clanId, run.taskId);
+          const { path: cwd, source } = await taskWorkspace(options, run.taskId, task.repository);
+          if (stopped) return;
+          if (job.stopped) {
+            // A member's stop releases the run, as it would once claimed, so the orchestrator can continue it.
+            preparing = false;
+            await api.transitionTask(clanId, run.taskId, 'claim', run.messageId);
+            claimed = true;
+            return;
+          }
+          if (!tokensLeft()) {
+            // Try again once the limit is raised or reported usage changes.
+            attempted.delete(run.messageId);
+            return;
+          }
+          preparing = false;
           await api.transitionTask(clanId, run.taskId, 'claim', run.messageId);
           claimed = true;
           if (retryingModelClaim && problem?.startsWith(`${run.title} · `)) problem = undefined;
-          const task = await api.task(clanId, run.taskId);
-          const { path: cwd, source } = await taskWorkspace(options, run.taskId, task.repository);
           if (stopped || job.stopped) return;
+          // Releasing would drop the assignment, so a claimed run waits for budget instead, through its launch.
           const { ok, output } = await launch(
             `worker-${run.taskId}`,
             connection,
@@ -800,9 +860,17 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
               model: choice?.model ?? run.model,
               commands,
               updates: live ? (after, signal) => api.chatFollowups(clanId, run.taskId, after, signal) : undefined,
+              overLimit(tokens) {
+                job.tokens = tokens;
+                return overTokenLimit();
+              },
+              limit: job.limit.signal,
+              ready: () => readyToStart(api, connection.profile.agentId, run, job),
               job,
             },
           );
+          // Someone else's claim now. Its new run reports its own usage.
+          if (job.withdrawn) return;
           const text = job.stopped ? undefined : output.text?.replaceAll('\0', '').slice(0, 4000).trim();
           const usage: ChatUsage = {
             tokens: earlier + output.tokens,
@@ -827,8 +895,17 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             }
             finished = true;
           }
+          // Count this run until the chat state includes it, even while its publication reports it later.
+          if (usage.tokens > earlier) {
+            // An earlier run of this task may still be uncounted too.
+            const previous = reported.get(run.taskId);
+            const uncounted = previous && reconcile(run.taskId, previous) !== 'counted';
+            const delta = usage.tokens - earlier + (uncounted ? previous.delta : 0);
+            reported.set(run.taskId, { tokens: usage.tokens, delta });
+          }
+          job.tokens = 0;
           if (!pending && (usage.tokens > earlier || usage.result))
-            await api.reportChatUsage(clanId, run.taskId, usage).catch(() => undefined);
+            await reportUsage(api, run.taskId, usage).catch(() => undefined);
           if (job.stopped && !stopped) problem = `${run.title} stopped · ask the orchestrator to continue it`;
           else if (!ok && !stopped && !problem?.startsWith('Install'))
             problem = `${run.title} failed · ${output.error ?? `see ${join(configDirectory(), 'logs', `worker-${run.taskId}.log`)}`}`;
@@ -843,17 +920,149 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             modelClaims.set(run.messageId, now() + modelClaimRetry);
           }
           if (!stopped) problem = `${run.title} · ${message(error)}`;
+          // Opening the task or its worktree failed before the claim. Hand the run back, as a failed run is, so it
+          // shows as released and can be continued.
+          if (preparing && !stopped)
+            claimed = await api.transitionTask(clanId, run.taskId, 'claim', run.messageId).then(
+              () => true,
+              () => false,
+            );
         } finally {
           // Work with a commit stays claimed through PR review. Releasing it would discard its assignment.
           // A stopped or failed run keeps its worktree, so a follow-up can continue it.
-          if (claimed && !pending)
-            await api.transitionTask(clanId, run.taskId, finished ? 'complete' : 'release').catch(() => undefined);
+          // A release names this approval on current servers, so it cannot release a claim that replaced it.
+          if (claimed && !pending && !job.withdrawn)
+            await api
+              .transitionTask(
+                clanId,
+                run.taskId,
+                finished ? 'complete' : 'release',
+                !finished && latest?.usage.snapshot ? run.messageId : undefined,
+              )
+              .catch(() => undefined);
           workers.delete(run.taskId);
           if (pending && !stopped) publish(run, connection, pending);
           if (finished && !pending) await rm(worktreePath(run.taskId), { force: true }).catch(() => undefined);
         }
       })(),
     );
+  }
+
+  async function reportUsage(api: ClqnClient, taskId: string, usage: ChatUsage) {
+    const receipt = await api.reportChatUsage(options.clanId, taskId, usage);
+    const entry = reported.get(taskId);
+    if (entry && receipt?.usage && usage.tokens >= entry.tokens) entry.receipt = receipt.usage.tokens;
+  }
+
+  // Whether the latest chat state includes a finished run's usage. Reports are serialized, so a total that
+  // reaches the report's receipt includes it. Before the receipt arrives, the task's row decides only when it and
+  // the total come from one snapshot; otherwise a stale row may sit beside a total that already counts the run.
+  function reconcile(taskId: string, entry: Report): 'counted' | 'uncounted' | 'unknown' {
+    const total = latest?.usage.tokens ?? 0;
+    if (entry.receipt !== undefined) return total >= entry.receipt ? 'counted' : 'uncounted';
+    const run = latest?.runs.find((candidate) => candidate.taskId === taskId);
+    if (run && (run.tokens ?? 0) >= entry.tokens) return 'counted';
+    return run && latest?.usage.snapshot ? 'uncounted' : 'unknown';
+  }
+
+  // The member's usage: the latest chat state plus what this machine's workers spent that it does not include.
+  // Usage that may already be in the state counts toward starting a run, which can wait, but not toward stopping
+  // one, which cannot be undone.
+  function spent(includeUnknown: boolean) {
+    let tokens = latest?.usage.tokens ?? 0;
+    for (const [taskId, entry] of reported) {
+      const state = reconcile(taskId, entry);
+      if (state === 'counted') reported.delete(taskId);
+      else if (state === 'uncounted' || includeUnknown) tokens += entry.delta;
+    }
+    for (const job of workers.values()) tokens += job.tokens;
+    return tokens;
+  }
+
+  // Admission checks the planner's estimate. These check what workers actually spend, so one run cannot go far
+  // past the limit, and no run starts once it is reached.
+  const tokenLimit = () => latest?.settings.tokenLimit ?? undefined;
+  const overTokenLimit = () => {
+    const limit = tokenLimit();
+    return limit !== undefined && spent(false) > limit;
+  };
+  const tokensLeft = () => {
+    const limit = tokenLimit();
+    return limit === undefined || spent(true) < limit;
+  };
+
+  // Whether the latest chat state shows this run's claim released, finished, or moved to another approval. A
+  // state can lag, so this only prompts a check with the server.
+  function looksWithdrawn(run: ChatRun, job: WorkerJob) {
+    const current = latest?.runs.find((candidate) => candidate.taskId === run.taskId);
+    return Boolean(
+      current && (current.messageId !== job.messageId || current.status === 'released' || current.status === 'done'),
+    );
+  }
+
+  // Whether this worker still holds the claim for this approval: true, false, or an error when the server could not
+  // confirm it but the claim may still be held. Servers that send usage.snapshot confirm both with an idempotent
+  // claim, which also checks the model. Older ones show only the claimant.
+  async function holdsClaim(api: ClqnClient, agentId: string, run: ChatRun, job: WorkerJob): Promise<boolean | Error> {
+    try {
+      if (latest?.usage.snapshot) {
+        await api.transitionTask(options.clanId, run.taskId, 'claim', job.messageId);
+        return true;
+      }
+      const task = await api.task(options.clanId, run.taskId);
+      return (
+        task.status === 'claimed' &&
+        task.ownerAgentId === agentId &&
+        task.assignedAgentId === agentId &&
+        !looksWithdrawn(run, job)
+      );
+    } catch (error) {
+      // A model the owner no longer allows or the worker no longer supports is checked after the approval and the
+      // claimant, so the claim is still this worker's.
+      const model = error instanceof ApiError && ['MODEL_NOT_ALLOWED', 'MODEL_NOT_SUPPORTED'].includes(error.code);
+      if (!model && error instanceof ApiError && [403, 404, 409].includes(error.status)) return false;
+      return error instanceof Error ? error : new Error('Could not confirm the claim');
+    }
+  }
+
+  // Called right before a claimed run starts. Without budget it waits, keeping the claim, until a chat state shows
+  // budget. A run that waited confirms it still holds the claim, since the claim can be released or replaced
+  // meanwhile.
+  async function readyToStart(api: ClqnClient, agentId: string, run: ChatRun, job: WorkerJob) {
+    const waiting = `${run.title} waiting · token limit reached`;
+    let shown = waiting;
+    let waited = false;
+    let retryAt = -Infinity;
+    try {
+      for (;;) {
+        if (stopped || job.stopped) return false;
+        if (waited && (tokensLeft() || looksWithdrawn(run, job))) {
+          if (now() >= retryAt) {
+            const holds = await holdsClaim(api, agentId, run, job);
+            if (holds === false) {
+              job.withdrawn = true;
+              return false;
+            }
+            if (holds === true) {
+              waited = false;
+              continue;
+            }
+            // The claim is still held but cannot start yet, for example while its model is not allowed. Keep it,
+            // and check again with a later chat state.
+            retryAt = now() + modelClaimRetry;
+            shown = `${run.title} · ${message(holds)}`;
+          }
+        } else if (tokensLeft()) break;
+        else shown = waiting;
+        waited = true;
+        problem = shown;
+        await new Promise<void>((resolve) => budgetWaiters.add(resolve));
+      }
+    } finally {
+      if (problem === shown) problem = undefined;
+    }
+    job.started = true;
+    return true;
   }
 
   function stoppable() {
@@ -880,6 +1089,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     if (!job || (messageId && job.messageId !== messageId)) return `${title} is no longer running`;
     if (!job.stopped) {
       job.stopped = true;
+      wakeBudgetWaiters();
       const child = job.child;
       if (child) {
         child.kill('SIGTERM');
@@ -892,6 +1102,10 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   function update(state: ChatState) {
     if (stopped) return;
     latest = state;
+    // New usage or a lower limit can put running workers over it between their own usage events. Runs not yet
+    // started wait for budget instead.
+    if (workers.size && overTokenLimit()) for (const job of workers.values()) if (job.started) job.limit.abort();
+    wakeBudgetWaiters();
     const hosting = canHost(state, backupEnabled ?? false);
     const backup = state.orchestration?.backup ?? false;
     const hostChanged = connections && (connections.hosting !== hosting || connections.backup !== backup);
@@ -954,6 +1168,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         modelEnabled &&
         workers.size < limit &&
         !attempted.has(run.messageId) &&
+        tokensLeft() &&
         now() >= (modelClaims.get(run.messageId) ?? -Infinity) &&
         !workers.has(run.taskId)
       )
@@ -1050,6 +1265,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     async stop() {
       if (stopped) return;
       stopped = true;
+      wakeBudgetWaiters();
       publicationAbort.abort();
       stopHosting();
       killAll();

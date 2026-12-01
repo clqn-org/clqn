@@ -43,6 +43,7 @@ import {
   chatRouteRequestSchema,
   chatSettingsSchema,
   chatStateSchema,
+  chatUsageReceiptSchema,
   chatUsageSchema,
   type SendChat,
   sendChatSchema,
@@ -350,7 +351,7 @@ export class ClqnClient {
   reportChatUsage(clanId: string, taskId: string, usage: ChatUsage) {
     return this.request(
       `${this.chatPath(clanId)}/tasks/${encodeURIComponent(taskId)}/usage`,
-      z.object({ ok: z.literal(true) }),
+      chatUsageReceiptSchema,
       chatUsageSchema.parse(usage),
     );
   }

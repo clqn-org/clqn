@@ -24,6 +24,10 @@ interface WorkerSessionOptions {
   model?: string | null | undefined;
   provider?: WorkerSource | undefined;
   pollInterval?: number | undefined;
+  // Called as usage grows. Returning true stops the worker at the member's token limit.
+  overLimit?: ((tokens: number) => boolean) | undefined;
+  // Aborted when other usage puts the member over their token limit.
+  limit?: AbortSignal | undefined;
 }
 
 const pollInterval = 1000;
@@ -53,7 +57,15 @@ interface RuntimeSession {
 function claudeSession(write: Write, idle: () => void, fail: Failure): RuntimeSession {
   const pending = new Set<string>();
   const output: Output = { tokens: 0 };
-  let turnTokens = 0;
+  // The session's total as of the last result. The current turn's calls add to it.
+  let completed = 0;
+  // The current turn's usage per API call, by message ID, so a stopped turn still counts what it spent.
+  const calls = new Map<string, number>();
+  const done = new Set<string>();
+  const set = (tokens: number) => {
+    output.tokens = Math.min(Math.max(output.tokens, tokens), Number.MAX_SAFE_INTEGER);
+  };
+  const streamed = () => [...calls.values()].reduce((sum, value) => sum + value, 0);
   function send(text: string, id: string) {
     pending.add(id);
     write({
@@ -74,15 +86,30 @@ function claudeSession(write: Write, idle: () => void, fail: Failure): RuntimeSe
       return true;
     },
     event(event, raw) {
+      const message = object(event.message);
+      if (event.type === 'assistant' && typeof message.id === 'string' && !done.has(message.id)) {
+        // Claude Code repeats a call's usage on each of its content blocks, so keep one value per call.
+        const usage = object(message.usage);
+        const tokens =
+          count(usage.input_tokens) + count(usage.cache_creation_input_tokens) + count(usage.output_tokens);
+        calls.set(message.id, Math.max(calls.get(message.id) ?? 0, tokens));
+        set(completed + streamed());
+      }
       if (event.type !== 'result') return true;
       const result = agentOutput('claude', raw);
-      turnTokens += result.tokens;
-      // The result's usage is per turn. modelUsage covers the whole session, including child agents.
+      // The result's usage is per turn. modelUsage covers the whole session, including child agents, and can
+      // exceed the turn's assistant events. Settle on the largest, so the next turn adds to it.
       const total = Object.values(object(event.modelUsage)).reduce<number>((sum, value) => {
         const usage = object(value);
         return sum + count(usage.inputTokens) + count(usage.outputTokens) + count(usage.cacheCreationInputTokens);
       }, 0);
-      output.tokens = Math.min(Math.max(output.tokens, total, turnTokens), Number.MAX_SAFE_INTEGER);
+      completed = Math.min(
+        Math.max(completed + Math.max(streamed(), result.tokens), total, output.tokens),
+        Number.MAX_SAFE_INTEGER,
+      );
+      for (const id of calls.keys()) done.add(id);
+      calls.clear();
+      set(completed);
       if (result.text) output.text = result.text;
       if (result.error) {
         const errors = Array.isArray(event.errors) ? event.errors : [];
@@ -274,6 +301,7 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
   let error: string | undefined;
   let ending = false;
   let finished = false;
+  let checkedTokens = 0;
 
   const write: Write = (value) => {
     if (!ending && !finished && !error) child.stdin?.write(`${JSON.stringify(value)}\n`);
@@ -344,12 +372,21 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
         return;
       }
       if (session.event(event, line)) log.write(`${line}\n`);
+      if (session.output.tokens > checkedTokens) {
+        checkedTokens = session.output.tokens;
+        if (options.overLimit?.(checkedTokens)) fail('Stopped at your token limit');
+      }
     });
     child.stderr?.on('data', (chunk: Buffer) => log.write(chunk));
     child.stdin?.on('error', () => fail('The worker session stopped accepting input'));
     child.once('error', (spawnError) => close(null, spawnError));
     child.once('close', close);
-    session.start(prompt);
+    const limited = () => fail('Stopped at your token limit');
+    options.limit?.addEventListener('abort', limited, { once: true });
+    child.once('close', () => options.limit?.removeEventListener('abort', limited));
+    // A run stopped before it starts never receives its prompt.
+    if (options.limit?.aborted) limited();
+    else session.start(prompt);
     void check();
   });
 }

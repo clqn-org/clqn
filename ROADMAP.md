@@ -8,7 +8,7 @@ Type `clqn`, and a chat opens in your terminal. You talk to one orchestrator age
 2. **Make or join a clan.** Pick "Create a clan" or "Join a clan" (your invites are listed). Then the full-screen chat opens, and everything happens there.
 3. **Message the orchestrator.** One host routes each message as it arrives. The leader normally hosts, and nominated members can opt in to cover when a host goes offline.
 4. **The orchestrator splits up the work.** Sub-orchestrators plan independent tasks in parallel on the host. Follow-ups go to the existing task and its approved worker session.
-5. **You say yes or no.** When the orchestrator wants to start an agent on your machine, you get asked. Type `y` or `n`. It never goes over your limits.
+5. **You say yes or no.** When the orchestrator wants to start an agent on your machine, you get asked. Type `y` or `n`. Running workers stop when they reach your token limit.
 6. **Watch it happen.** A sidebar shows who's working, task progress, and tokens used over time.
 7. **Review the pull request.** Workers publish code changes from their task branches. The clan leader reviews the PR and approves its commit in chat. clqn merges approved work once checks pass.
 8. **Your `main` stays current.** While chat is open, GitHub notifications trigger a fast-forward of clean local default-branch checkouts.
@@ -34,7 +34,7 @@ Each member sets their own:
 - Stop a running agent (Ctrl+X or ■ Stop) and later ask the orchestrator to continue the same task in its worktree, branch, and pull request
 - Yes/no approvals in the chat (Ctrl+P, then `y`/`n`), or automatic approval
 - Approved agents start in the background on the member's machine, with the approved model
-- Limits: new members pick Full access (no limits) or Custom when they join; edit token, agent-count, and model limits in settings (Ctrl+S). All are enforced before each delegation
+- Limits: new members pick Full access (no limits) or Custom when they join; edit token, agent-count, and model limits in settings (Ctrl+S). All are enforced before each delegation, and running workers stop once actual usage passes the token limit
 - Live sidebar: each delegation's task, worker, status, and tokens
 - Metrics view (Ctrl+G): tokens and active agents over time, tokens by member and by task, and queue wait, over 24h or 7d
 - GitHub repository linking during chat setup. Signed push webhooks and a slow fallback keep clean default-branch checkouts current while chat is open
@@ -45,7 +45,11 @@ Each member sets their own:
 
 ## What's next
 
-- Nothing queued. Pick from **Later**.
+- **Show the task description in approvals.** The Spawn line shows only the title, model, and estimate, but the worker follows the description.
+- **Keep workers away from local credentials.** Workers in clans without a linked repository run inside the clqn config directory, and sandboxes limit writes, not reads.
+- **Reserve task branches on the server.** Any task can claim a `clqn/task-*` branch, which then breaks that chat task's publishing with a server error.
+- **Decide how direct GitHub merges count.** A PR merged outside clqn completes its task without leader approval or the check gate.
+- **Clean up stuck workers.** Stopping sends SIGTERM only, and a task claimed by a chat that crashed stays claimed.
 
 ## Later
 
