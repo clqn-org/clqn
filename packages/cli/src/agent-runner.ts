@@ -1000,9 +1000,10 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     );
   }
 
-  // Whether this worker still holds the claim for this approval, or undefined when the server could not say.
-  // Servers that send usage.snapshot confirm both with an idempotent claim. Older ones show only the claimant.
-  async function holdsClaim(api: ClqnClient, agentId: string, run: ChatRun, job: WorkerJob) {
+  // Whether this worker still holds the claim for this approval: true, false, or an error when the server could not
+  // confirm it but the claim may still be held. Servers that send usage.snapshot confirm both with an idempotent
+  // claim, which also checks the model. Older ones show only the claimant.
+  async function holdsClaim(api: ClqnClient, agentId: string, run: ChatRun, job: WorkerJob): Promise<boolean | Error> {
     try {
       if (latest?.usage.snapshot) {
         await api.transitionTask(options.clanId, run.taskId, 'claim', job.messageId);
@@ -1016,8 +1017,11 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         !looksWithdrawn(run, job)
       );
     } catch (error) {
-      if (error instanceof ApiError && [403, 404, 409].includes(error.status)) return false;
-      return undefined;
+      // A model the owner no longer allows or the worker no longer supports is checked after the approval and the
+      // claimant, so the claim is still this worker's.
+      const model = error instanceof ApiError && ['MODEL_NOT_ALLOWED', 'MODEL_NOT_SUPPORTED'].includes(error.code);
+      if (!model && error instanceof ApiError && [403, 404, 409].includes(error.status)) return false;
+      return error instanceof Error ? error : new Error('Could not confirm the claim');
     }
   }
 
@@ -1026,28 +1030,36 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   // meanwhile.
   async function readyToStart(api: ClqnClient, agentId: string, run: ChatRun, job: WorkerJob) {
     const waiting = `${run.title} waiting · token limit reached`;
+    let shown = waiting;
     let waited = false;
+    let retryAt = -Infinity;
     try {
       for (;;) {
         if (stopped || job.stopped) return false;
         if (waited && (tokensLeft() || looksWithdrawn(run, job))) {
-          const holds = await holdsClaim(api, agentId, run, job);
-          if (holds === false) {
-            job.withdrawn = true;
-            return false;
-          }
-          // A failed check keeps the claim and tries again with the next chat state.
-          if (holds) {
-            waited = false;
-            continue;
+          if (now() >= retryAt) {
+            const holds = await holdsClaim(api, agentId, run, job);
+            if (holds === false) {
+              job.withdrawn = true;
+              return false;
+            }
+            if (holds === true) {
+              waited = false;
+              continue;
+            }
+            // The claim is still held but cannot start yet, for example while its model is not allowed. Keep it,
+            // and check again with a later chat state.
+            retryAt = now() + modelClaimRetry;
+            shown = `${run.title} · ${message(holds)}`;
           }
         } else if (tokensLeft()) break;
+        else shown = waiting;
         waited = true;
-        problem = waiting;
+        problem = shown;
         await new Promise<void>((resolve) => budgetWaiters.add(resolve));
       }
     } finally {
-      if (problem === waiting) problem = undefined;
+      if (problem === shown) problem = undefined;
     }
     job.started = true;
     return true;

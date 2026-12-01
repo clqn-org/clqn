@@ -109,10 +109,14 @@ test('PostgreSQL: models must be supported by the worker and allowed by its owne
   assert.equal(await errorCode(await claim(), 409), 'MODEL_NOT_ALLOWED');
   assert.equal((await setAllowedModels([grok, deepseek])).status, 200);
   assert.equal((await claim()).status, 200);
-  // A worker that waited for budget confirms its claim, which checks the model again.
+  // A worker that waited for budget confirms its claim, which checks the model again. The claim stays its own.
   assert.equal((await setAllowedModels([gemini])).status, 200);
   assert.equal(await errorCode(await claim(), 409), 'MODEL_NOT_ALLOWED');
   assert.equal((await setAllowedModels([grok, deepseek])).status, 200);
+  assert.equal((await setModels(member.token, [grok])).status, 200);
+  assert.equal(await errorCode(await claim(), 409), 'MODEL_NOT_SUPPORTED');
+  assert.equal((await state()).runs.find(({ messageId }) => messageId === run!.messageId)?.status, 'running');
+  assert.equal((await setModels(member.token, supportedModels)).status, 200);
   assert.equal((await claim()).status, 200);
   assert.equal((await setModels(member.token, [])).status, 200);
   assert.equal((await request(workerToken, `/chat/tasks/${run!.taskId}/usage`, { tokens: 25 })).status, 200);

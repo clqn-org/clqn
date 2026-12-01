@@ -949,7 +949,8 @@ async function claimedRunWaiting(t: TestContext) {
   await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'claude' });
   const transitions: [string, string | undefined][] = [];
   // A leader's release clears the assignment as well as the claim, so the worker cannot claim it again.
-  const task = { claimed: false, assigned: true, approval: randomUUID(), unavailable: 0 };
+  // model is the error code a claim gets while the approved model is not allowed or no longer supported.
+  const task = { claimed: false, assigned: true, approval: randomUUID(), unavailable: 0, model: '' };
   let claim: () => void = () => undefined;
   const conflict = () => new ApiError(409, 'CHAT_CONFLICT', 'This delegation is no longer the current approval');
   const api = {
@@ -961,6 +962,8 @@ async function claimedRunWaiting(t: TestContext) {
       transitions.push([action, messageId]);
       if (task.unavailable && task.unavailable--) throw new ApiError(503, 'UNAVAILABLE', 'Service unavailable');
       if (messageId !== undefined && messageId !== task.approval) throw conflict();
+      // As in the API, the model is checked after the approval and the claimant.
+      if (action === 'claim' && task.model) throw new ApiError(409, task.model, 'The approved model cannot be used');
       if (action === 'release') {
         if (!task.claimed) throw conflict();
         task.claimed = false;
@@ -985,6 +988,7 @@ async function claimedRunWaiting(t: TestContext) {
     runtimes: async () => ['claude'],
     agentClient: () => workerApi,
     workspace: async () => f.directory,
+    now: f.now,
   });
   t.after(() => runner.stop());
   const first = task.approval;
@@ -1015,7 +1019,7 @@ async function claimedRunWaiting(t: TestContext) {
   claim();
   await until(() => /Claimed fix waiting · token limit reached/.test(runner.status() ?? ''));
   assert.equal(f.spawned.length, 0);
-  return { runner, f, task, transitions, state, settle, first, workerId };
+  return { runner, f, task, transitions, state, settle, first, workerId, advance: f.advance };
 }
 
 test('a run whose budget runs out while it is claimed waits, then starts when the limit is raised', async (t) => {
@@ -1034,12 +1038,13 @@ test('a run whose budget runs out while it is claimed waits, then starts when th
 });
 
 test('a waiting run keeps its claim when the server cannot confirm it, and starts on a later state', async (t) => {
-  const { runner, f, task, transitions, state, settle, first } = await claimedRunWaiting(t);
+  const { runner, f, task, transitions, state, settle, first, advance } = await claimedRunWaiting(t);
   task.unavailable = 1;
   runner.update(state(1000, 2000));
   await settle();
   assert.equal(f.spawned.length, 0);
   assert.equal(task.claimed, true, 'a failed check does not release the claim');
+  advance(5_000);
   runner.update(state(1000, 2000));
   await until(() => f.spawned[0]?.child.input.includes(`Task for ${first}`) ?? false);
   assert.deepEqual(transitions, [
@@ -1048,6 +1053,33 @@ test('a waiting run keeps its claim when the server cannot confirm it, and start
     ['claim', first],
   ]);
 });
+
+for (const code of ['MODEL_NOT_ALLOWED', 'MODEL_NOT_SUPPORTED']) {
+  test(`a waiting run keeps its claim through ${code} and starts once its model can be used`, async (t) => {
+    const { runner, f, task, transitions, state, settle, first, advance } = await claimedRunWaiting(t);
+    task.model = code;
+    runner.update(state(1000, 2000));
+    await until(() => /The approved model cannot be used/.test(runner.status() ?? ''));
+    assert.equal(f.spawned.length, 0);
+    assert.equal(task.claimed, true, 'the claim is neither released nor abandoned');
+    assert.equal(transitions.filter(([action]) => action === 'release').length, 0);
+    // States before the retry interval do not ask again.
+    runner.update(state(1000, 2000));
+    await settle();
+    assert.equal(transitions.length, 2);
+    // Once the model can be used again, a later state starts the run on its original claim.
+    task.model = '';
+    advance(5_000);
+    runner.update(state(1000, 2000));
+    await until(() => f.spawned[0]?.child.input.includes(`Task for ${first}`) ?? false);
+    assert.deepEqual(transitions, [
+      ['claim', first],
+      ['claim', first],
+      ['claim', first],
+    ]);
+    assert.doesNotMatch(runner.status() ?? '', /model/);
+  });
+}
 
 test('a run whose worktree cannot open is handed back for the orchestrator to continue', async (t) => {
   const f = await fixture(t);
