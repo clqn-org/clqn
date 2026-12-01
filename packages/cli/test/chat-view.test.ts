@@ -7,6 +7,7 @@ import {
   messageLines,
   orchestratorModelField,
   painter,
+  picksClaudeAlias,
   plannerLimitField,
   settingsFields,
   settingsGroups,
@@ -106,7 +107,8 @@ test('host settings show the orchestrator model and recommend stronger reasoning
     settingsLines({ ...settings, ...extra }, 65, painter(false), 20, '').join('\n');
   assert.doesNotMatch(render({}), /Host model/);
   assert.match(render({ orchestratorRuntime: 'codex' }), /Host agent {7}Codex\n› Host model {7}Default/);
-  assert.match(render({ orchestratorRuntime: 'claude' }), /such as opus or sonnet/);
+  assert.match(render({ orchestratorRuntime: 'claude' }), /picks opus,\s+sonnet, haiku, or fable/);
+  assert.match(render({ orchestratorRuntime: 'codex' }), /model\s+in\s+your\s+Codex\s+config/);
   assert.match(
     render({ orchestratorRuntime: 'claude', field: hostAgentField }),
     /› Host agent {7}Claude Code[\s\S]*choose which agent CLI hosts/,
@@ -416,4 +418,32 @@ test('typed settings rows show an inverse caret that follows the cursor', () => 
   const long = row({ agents: { ...settings.agents, workerModels: `${'x'.repeat(200)}END` } });
   assert.match(long, /END.*\x1b\[7m /);
   assert.doesNotMatch(row({ field: 0 }) ?? '', /\x1b\[7m/);
+});
+
+test('Claude Code host models cycle short names with ←→ until a full ID is typed', () => {
+  assert.ok(picksClaudeAlias(orchestratorModelField, 'claude', ''));
+  assert.ok(picksClaudeAlias(orchestratorModelField, 'claude', 'sonnet'));
+  assert.ok(!picksClaudeAlias(orchestratorModelField, 'claude', 'claude-opus-4-8'));
+  assert.ok(!picksClaudeAlias(orchestratorModelField, 'codex', ''));
+  assert.ok(!picksClaudeAlias(workerModelsField, 'claude', ''));
+  const keys = (model: string, runtime: 'claude' | 'codex' = 'claude') =>
+    settingsLines(
+      {
+        value: defaultChatSettings,
+        tokenText: '',
+        agentText: '',
+        modelText: '',
+        field: orchestratorModelField,
+        action: 'Save settings',
+        orchestratorRuntime: runtime,
+        agents: { installed: [runtime], off: [], orchestratorModels: { codex: model, claude: model } },
+      },
+      90,
+      painter(false),
+      30,
+      '',
+    ).find((line) => line.startsWith('↑↓'));
+  assert.match(keys('opus')!, /←→ Change/);
+  assert.match(keys('claude-opus-4-8')!, /←→ Cursor/);
+  assert.match(keys('', 'codex')!, /←→ Cursor/);
 });

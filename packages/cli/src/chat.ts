@@ -23,6 +23,7 @@ import {
   backupHostingField,
   characters,
   chatFrame,
+  claudeModelAliases,
   clip,
   deleteClanField,
   type Frame,
@@ -30,6 +31,7 @@ import {
   messageLines,
   orchestratorModelField,
   painter,
+  picksClaudeAlias,
   plain,
   plannerLimitField,
   type StopTarget,
@@ -716,6 +718,14 @@ export async function runChat(
       } else setup = undefined;
     } else if (key.name === 'tab' || key.name === 'up' || key.name === 'down') {
       move(key.name === 'up' || key.shift ? -1 : 1);
+    } else if ((key.name === 'left' || key.name === 'right') && picksClaudeAlias(setup.field, runtime, value)) {
+      const at = claudeModelAliases.indexOf(value!.trim());
+      const next =
+        claudeModelAliases[
+          (at + (key.name === 'left' ? -1 : 1) + claudeModelAliases.length) % claudeModelAliases.length
+        ]!;
+      setText(setup, setup.field, next);
+      setup.caret = undefined;
     } else if (value !== undefined && key.name !== 'return') {
       if (key.name === 'left') setup.caret = Math.max(0, caret - 1);
       else if (key.name === 'right') setup.caret = Math.min(chars.length, caret + 1);

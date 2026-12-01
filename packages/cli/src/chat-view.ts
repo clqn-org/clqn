@@ -244,6 +244,12 @@ export const plannerLimitField = 11;
 export const orchestratorModelField = 12;
 export const workerModelsField = 13;
 export const hostAgentField = 14;
+// Claude Code's short names follow the newest model in each family, so this list does not go stale.
+// Blank keeps the CLI's default.
+export const claudeModelAliases = ['', 'opus', 'sonnet', 'haiku', 'fable'];
+// ←→ picks a short name when the Host model row for Claude Code is blank or holds one; otherwise it moves the caret.
+export const picksClaudeAlias = (field: number, runtime: Runtime | undefined, value: string | undefined) =>
+  field === orchestratorModelField && runtime === 'claude' && claudeModelAliases.includes((value ?? '').trim());
 // Settings, then the session action on its own, then clan and account actions.
 export const settingsGroups = (
   hasInvite: boolean,
@@ -338,7 +344,8 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     [hasInvite ? 7 : 6]: [settings.action, ''],
     [hasInvite ? 8 : 7]: ['Sign out', ''],
   };
-  const typing = settingText(settings, settings.field, runtime) !== undefined;
+  const text = settingText(settings, settings.field, runtime);
+  const typing = text !== undefined && !picksClaudeAlias(settings.field, runtime, text);
   const hint =
     hasInvite && settings.field === 6
       ? 'Type a teammate’s email and press Enter to invite them to this clan.'
@@ -351,7 +358,9 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
             : settings.field === hostAgentField
               ? 'Press ←→ to choose which agent CLI hosts the orchestrator. Saving applies to new turns.'
               : settings.field === orchestratorModelField
-                ? `A stronger reasoning model is recommended. Enter a model name ${runtime === 'claude' ? '(such as opus or sonnet) ' : ''}or ID that ${runtime ? runtimeNames[runtime] : 'the host agent'} accepts, or leave it blank for its default. Saving applies to new turns.`
+                ? runtime === 'claude'
+                  ? 'A stronger reasoning model is recommended. ←→ picks opus, sonnet, haiku, or fable, which follow the newest model; or type a full model ID. Blank uses the default. Saving applies to new turns.'
+                  : 'A stronger reasoning model is recommended. Enter a model ID Codex accepts, or leave it blank for the model in your Codex config. Saving applies to new turns.'
                 : settings.field === workerModelsField
                   ? 'Enter comma-separated source:model IDs, such as deepseek:deepseek-flash. Blank turns configured workers off.'
                   : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
