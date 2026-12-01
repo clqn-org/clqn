@@ -530,6 +530,12 @@ export async function requireChatClaim(
     );
 }
 
+// The task's chat approval. A continuation moves the task to its new approval, so an older one no longer matches.
+export async function requireCurrentDelegation(db: WorkspaceDb, taskId: string, messageId: string) {
+  const [row] = await db.select({ id: chatMessages.id }).from(chatMessages).where(eq(chatMessages.taskId, taskId));
+  if (row?.id !== messageId) throw conflict('This delegation is no longer the current approval');
+}
+
 export async function isChatTask(db: WorkspaceDb, taskId: string) {
   const [row] = await db.select({ id: chatMessages.id }).from(chatMessages).where(eq(chatMessages.taskId, taskId));
   return Boolean(row);

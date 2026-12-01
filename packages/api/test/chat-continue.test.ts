@@ -96,6 +96,11 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   assert.match(await oldClient.text(), /Update clqn/);
   assert.equal((await request(worker.token, `${task}/claim`, { messageId: first })).status, 409);
   assert.equal((await request(worker.token, `${task}/claim`, { messageId: retry })).status, 200);
+  // A worker that waited to start confirms its claim for the current approval. Nobody else can.
+  assert.equal((await request(worker.token, `${task}/claim`, { messageId: retry })).status, 200);
+  assert.equal((await request(worker.token, `${task}/claim`, { messageId: first })).status, 409);
+  assert.equal((await request(other.token, `${task}/claim`, { messageId: retry })).status, 409);
+  assert.equal((await request(worker.token, `${task}/claim`, {})).status, 409);
   assert.equal((await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 20 })).status, 409);
   const secondReport = await request(worker.token, `/chat/tasks/${taskId}/usage`, { tokens: 50 });
   assert.equal(secondReport.status, 200);
@@ -126,6 +131,10 @@ test('PostgreSQL: a follow-up continues a stopped or published chat task with it
   assert.deepEqual((await state()).usage, { tokens: 50, reserved: 12, agents: 1, snapshot: true });
   assert.equal((await run(followUp))?.status, 'queued');
   assert.equal((await request(worker.token, `${task}/claim`, { messageId: followUp })).status, 200);
+  assert.equal((await state()).running, 1);
+  // Cleanup from the replaced run names its approval, so it cannot release the new claim.
+  assert.equal((await request(worker.token, `${task}/release`, { messageId: retry })).status, 409);
+  assert.equal((await request(worker.token, `${task}/complete`, { messageId: followUp })).status, 400);
   assert.equal((await state()).running, 1);
 
   // GitHub confirming a merge of the old head does not complete the run that is still working.

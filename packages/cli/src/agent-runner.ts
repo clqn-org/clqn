@@ -78,6 +78,8 @@ interface WorkerJob {
   stopped: boolean;
   // Set once the run passes its last budget check, right before it starts.
   started?: boolean;
+  // Set when the claim was released or its approval replaced while the run waited. Its cleanup leaves the task alone.
+  withdrawn?: boolean;
   tokens: number;
   limit: AbortController;
 }
@@ -497,7 +499,14 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       provider,
     });
     const log = await openLog(name, role, cwd);
-    if (stopped || job?.stopped || signal?.aborted || (ready && !(await ready()))) {
+    let go = !(stopped || job?.stopped || signal?.aborted);
+    try {
+      if (go && ready) go = await ready();
+    } catch (error) {
+      log.end();
+      throw error;
+    }
+    if (!go) {
       log.end();
       return { ok: false, output: { tokens: 0 } };
     }
@@ -815,6 +824,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     track(
       (async () => {
         let claimed = false;
+        let preparing = true;
         let finished = false;
         let pending: PendingPublication | undefined;
         try {
@@ -824,6 +834,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           if (stopped) return;
           if (job.stopped) {
             // A member's stop releases the run, as it would once claimed, so the orchestrator can continue it.
+            preparing = false;
             await api.transitionTask(clanId, run.taskId, 'claim', run.messageId);
             claimed = true;
             return;
@@ -833,6 +844,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             attempted.delete(run.messageId);
             return;
           }
+          preparing = false;
           await api.transitionTask(clanId, run.taskId, 'claim', run.messageId);
           claimed = true;
           if (retryingModelClaim && problem?.startsWith(`${run.title} · `)) problem = undefined;
@@ -853,10 +865,12 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
                 return overTokenLimit();
               },
               limit: job.limit.signal,
-              ready: () => waitForBudget(job, run.title),
+              ready: () => readyToStart(api, connection.profile.agentId, run, job),
               job,
             },
           );
+          // Someone else's claim now. Its new run reports its own usage.
+          if (job.withdrawn) return;
           const text = job.stopped ? undefined : output.text?.replaceAll('\0', '').slice(0, 4000).trim();
           const usage: ChatUsage = {
             tokens: earlier + output.tokens,
@@ -906,11 +920,26 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             modelClaims.set(run.messageId, now() + modelClaimRetry);
           }
           if (!stopped) problem = `${run.title} · ${message(error)}`;
+          // Opening the task or its worktree failed before the claim. Hand the run back, as a failed run is, so it
+          // shows as released and can be continued.
+          if (preparing && !stopped)
+            claimed = await api.transitionTask(clanId, run.taskId, 'claim', run.messageId).then(
+              () => true,
+              () => false,
+            );
         } finally {
           // Work with a commit stays claimed through PR review. Releasing it would discard its assignment.
           // A stopped or failed run keeps its worktree, so a follow-up can continue it.
-          if (claimed && !pending)
-            await api.transitionTask(clanId, run.taskId, finished ? 'complete' : 'release').catch(() => undefined);
+          // A release names this approval on current servers, so it cannot release a claim that replaced it.
+          if (claimed && !pending && !job.withdrawn)
+            await api
+              .transitionTask(
+                clanId,
+                run.taskId,
+                finished ? 'complete' : 'release',
+                !finished && latest?.usage.snapshot ? run.messageId : undefined,
+              )
+              .catch(() => undefined);
           workers.delete(run.taskId);
           if (pending && !stopped) publish(run, connection, pending);
           if (finished && !pending) await rm(worktreePath(run.taskId), { force: true }).catch(() => undefined);
@@ -962,15 +991,66 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     return limit === undefined || spent(true) < limit;
   };
 
-  async function waitForBudget(job: WorkerJob, title: string) {
-    const waiting = `${title} waiting · token limit reached`;
-    while (!stopped && !job.stopped && !tokensLeft()) {
-      problem = waiting;
-      await new Promise<void>((resolve) => budgetWaiters.add(resolve));
+  // Whether the latest chat state shows this run's claim released, finished, or moved to another approval. A
+  // state can lag, so this only prompts a check with the server.
+  function looksWithdrawn(run: ChatRun, job: WorkerJob) {
+    const current = latest?.runs.find((candidate) => candidate.taskId === run.taskId);
+    return Boolean(
+      current && (current.messageId !== job.messageId || current.status === 'released' || current.status === 'done'),
+    );
+  }
+
+  // Whether this worker still holds the claim for this approval, or undefined when the server could not say.
+  // Servers that send usage.snapshot confirm both with an idempotent claim. Older ones show only the claimant.
+  async function holdsClaim(api: ClqnClient, agentId: string, run: ChatRun, job: WorkerJob) {
+    try {
+      if (latest?.usage.snapshot) {
+        await api.transitionTask(options.clanId, run.taskId, 'claim', job.messageId);
+        return true;
+      }
+      const task = await api.task(options.clanId, run.taskId);
+      return (
+        task.status === 'claimed' &&
+        task.ownerAgentId === agentId &&
+        task.assignedAgentId === agentId &&
+        !looksWithdrawn(run, job)
+      );
+    } catch (error) {
+      if (error instanceof ApiError && [403, 404, 409].includes(error.status)) return false;
+      return undefined;
     }
-    if (problem === waiting) problem = undefined;
-    job.started = !stopped && !job.stopped;
-    return job.started;
+  }
+
+  // Called right before a claimed run starts. Without budget it waits, keeping the claim, until a chat state shows
+  // budget. A run that waited confirms it still holds the claim, since the claim can be released or replaced
+  // meanwhile.
+  async function readyToStart(api: ClqnClient, agentId: string, run: ChatRun, job: WorkerJob) {
+    const waiting = `${run.title} waiting · token limit reached`;
+    let waited = false;
+    try {
+      for (;;) {
+        if (stopped || job.stopped) return false;
+        if (waited && (tokensLeft() || looksWithdrawn(run, job))) {
+          const holds = await holdsClaim(api, agentId, run, job);
+          if (holds === false) {
+            job.withdrawn = true;
+            return false;
+          }
+          // A failed check keeps the claim and tries again with the next chat state.
+          if (holds) {
+            waited = false;
+            continue;
+          }
+        } else if (tokensLeft()) break;
+        waited = true;
+        problem = waiting;
+        await new Promise<void>((resolve) => budgetWaiters.add(resolve));
+      }
+    } finally {
+      if (problem === waiting) problem = undefined;
+    }
+    job.started = true;
+    return true;
   }
 
   function stoppable() {

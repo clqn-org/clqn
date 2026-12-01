@@ -16,7 +16,7 @@ import { and, eq, isNull, or, type SQL, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
-import { isChatTask, ownerSettings, requireChatClaim } from '../db/chat-actions.js';
+import { isChatTask, ownerSettings, requireChatClaim, requireCurrentDelegation } from '../db/chat-actions.js';
 import { agents, linkedRepositories, memberships } from '../db/schema.js';
 import { recordTaskIntegration, tasks } from '../db/tasks.js';
 import { appendEvent, requireClan, requirePersonal, type WorkspaceDb } from '../lib/access.js';
@@ -467,16 +467,19 @@ export function createTaskRoutes(db: WorkspaceDb) {
       const membership = await requireClan(db, actor, clanId);
       const filter = resourceFilter(tasks, clanId, c.req.param('taskId'));
       const claim = action === 'claim';
+      // A claim or release can name the chat approval it acts for. It then fails once that approval is superseded.
+      const delegated = action !== 'complete';
       const body = z
-        .object({ messageId: (claim ? z.uuid() : z.never()).optional() })
+        .object({ messageId: (delegated ? z.uuid() : z.never()).optional() })
         .strict()
         .safeParse(await c.req.json().catch(() => null));
       if (!body.success)
         throw new ApiError(
           400,
           'INVALID_REQUEST',
-          claim ? 'Expected an optional approval message UUID' : 'Expected an empty JSON object',
+          delegated ? 'Expected an optional approval message UUID' : 'Expected an empty JSON object',
         );
+      const { messageId } = body.data;
       const task = await db.transaction(async (tx) => {
         // Approval locks the membership and agent before the task. Use the same order for claims.
         let supportedModels: string[] | null | undefined;
@@ -494,13 +497,25 @@ export function createTaskRoutes(db: WorkspaceDb) {
         const [row] = await tx.select().from(tasks).where(filter).for('update');
         if (!row) throw missingTask();
         const leaderReset = action === 'release' && !actor.agentId && membership.role === 'leader';
+        // A worker that waited before starting confirms it still holds the claim for the same approval.
+        if (
+          claim &&
+          messageId &&
+          row.status === 'claimed' &&
+          row.assignedAgentId === actor.agentId &&
+          ownTask(row, actor)
+        ) {
+          await requireChatClaim(tx, row.id, messageId, supportedModels, allowedModels);
+          return taskView(row);
+        }
         if (row.status !== (claim ? 'open' : 'claimed')) throw conflict();
         if (claim) {
           if (row.assignedAgentId && row.assignedAgentId !== actor.agentId) throw conflict();
           if (!row.assignedAgentId && (await isChatTask(tx, row.id))) throw conflict();
           if (row.assignedAgentId || body.data.messageId)
-            await requireChatClaim(tx, row.id, body.data.messageId, supportedModels, allowedModels);
+            await requireChatClaim(tx, row.id, messageId, supportedModels, allowedModels);
         } else if (!leaderReset && !ownTask(row, actor)) throw conflict();
+        if (action === 'release' && messageId) await requireCurrentDelegation(tx, row.id, messageId);
         if (action === 'release' && row.repository?.state === 'merged')
           throw new ApiError(409, 'TASK_CONFLICT', 'Merged tasks must be completed by their owner, not released');
         if (action === 'complete' && row.repository && row.repository.state !== 'merged')

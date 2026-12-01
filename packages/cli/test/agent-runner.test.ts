@@ -940,23 +940,39 @@ test('a report still in flight counts when one snapshot shows the task without i
   assert.deepEqual(transitions.get(secondId), ['claim', 'release']);
 });
 
-test('a run whose budget runs out while it is claimed waits, then starts when the limit is raised', async (t) => {
+// A run claimed at 900 of 1,000 tokens whose budget runs out while the claim is in flight, so it waits. The fake
+// server tracks the task's claim and current approval, like the API's claim and release checks.
+async function claimedRunWaiting(t: TestContext) {
   const f = await fixture(t);
   const workerId = randomUUID();
   const taskId = randomUUID();
   await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'claude' });
-  const transitions: string[] = [];
+  const transitions: [string, string | undefined][] = [];
+  // A leader's release clears the assignment as well as the claim, so the worker cannot claim it again.
+  const task = { claimed: false, assigned: true, approval: randomUUID(), unavailable: 0 };
   let claim: () => void = () => undefined;
+  const conflict = () => new ApiError(409, 'CHAT_CONFLICT', 'This delegation is no longer the current approval');
   const api = {
     whoami: async () => ({ id: userId, email: 'member@example.com' }),
     listAgents: async () => ({ agents: [agent(workerId, 'worker')] }),
   } as unknown as ClqnClient;
   const workerApi = {
-    transitionTask: async (_clan: string, _id: string, action: string) => {
-      transitions.push(action);
-      if (action === 'claim') await new Promise<void>((resolve) => (claim = resolve));
+    transitionTask: async (_clan: string, _id: string, action: string, messageId?: string) => {
+      transitions.push([action, messageId]);
+      if (task.unavailable && task.unavailable--) throw new ApiError(503, 'UNAVAILABLE', 'Service unavailable');
+      if (messageId !== undefined && messageId !== task.approval) throw conflict();
+      if (action === 'release') {
+        if (!task.claimed) throw conflict();
+        task.claimed = false;
+      } else if (action === 'claim' && !task.claimed) {
+        if (!task.assigned) throw conflict();
+        // The first claim is held until the test lets it return.
+        if (transitions.filter(([name]) => name === 'claim').length === 1)
+          await new Promise<void>((resolve) => (claim = resolve));
+        task.claimed = true;
+      }
     },
-    task: async () => ({ id: taskId, description: 'Claimed task' }),
+    task: async () => ({ id: taskId, description: `Task for ${task.approval}` }),
     reportChatUsage: async () => ({ ok: true }),
     chatFollowups: async (_clan: string, _id: string, after: number) => ({ messages: [], next: after }),
   } as unknown as ClqnClient;
@@ -971,7 +987,8 @@ test('a run whose budget runs out while it is claimed waits, then starts when th
     workspace: async () => f.directory,
   });
   t.after(() => runner.stop());
-  const state = (tokens: number, tokenLimit: number) =>
+  const first = task.approval;
+  const state = (tokens: number, tokenLimit: number, run: Partial<ChatRun> = {}) =>
     chatState({
       settings: { approval: 'automatic', tokenLimit, agentLimit: null, allowedModels: null, commands: 'sandboxed' },
       usage: { tokens, reserved: 0, agents: 1, snapshot: true },
@@ -979,8 +996,103 @@ test('a run whose budget runs out while it is claimed waits, then starts when th
       work: { pending: null, ready: [] },
       runs: [
         {
-          messageId: randomUUID(),
+          messageId: first,
           title: 'Claimed fix',
+          worker: 'Claude Code',
+          workerId,
+          estimatedTokens: 1,
+          taskId,
+          status: task.claimed ? 'running' : 'queued',
+          tokens: null,
+          ...run,
+        },
+      ],
+    });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+  runner.update(state(900, 1000));
+  await until(() => transitions.length === 1);
+  runner.update(state(1000, 1000));
+  claim();
+  await until(() => /Claimed fix waiting · token limit reached/.test(runner.status() ?? ''));
+  assert.equal(f.spawned.length, 0);
+  return { runner, f, task, transitions, state, settle, first, workerId };
+}
+
+test('a run whose budget runs out while it is claimed waits, then starts when the limit is raised', async (t) => {
+  const { runner, f, transitions, state, settle, first } = await claimedRunWaiting(t);
+  runner.update(state(1050, 1000));
+  await settle();
+  assert.equal(f.spawned.length, 0, 'no agent starts or receives its prompt past the limit');
+  // It kept its claim, confirms it for the same approval, and starts once the limit is raised.
+  runner.update(state(1050, 2000));
+  await until(() => f.spawned[0]?.child.input.includes(`Task for ${first}`) ?? false);
+  assert.deepEqual(transitions, [
+    ['claim', first],
+    ['claim', first],
+  ]);
+  assert.doesNotMatch(runner.status() ?? '', /waiting/);
+});
+
+test('a waiting run keeps its claim when the server cannot confirm it, and starts on a later state', async (t) => {
+  const { runner, f, task, transitions, state, settle, first } = await claimedRunWaiting(t);
+  task.unavailable = 1;
+  runner.update(state(1000, 2000));
+  await settle();
+  assert.equal(f.spawned.length, 0);
+  assert.equal(task.claimed, true, 'a failed check does not release the claim');
+  runner.update(state(1000, 2000));
+  await until(() => f.spawned[0]?.child.input.includes(`Task for ${first}`) ?? false);
+  assert.deepEqual(transitions, [
+    ['claim', first],
+    ['claim', first],
+    ['claim', first],
+  ]);
+});
+
+test('a run whose worktree cannot open is handed back for the orchestrator to continue', async (t) => {
+  const f = await fixture(t);
+  const workerId = randomUUID();
+  const taskId = randomUUID();
+  const messageId = randomUUID();
+  await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'claude' });
+  const transitions: [string, string | undefined][] = [];
+  const api = {
+    whoami: async () => ({ id: userId, email: 'member@example.com' }),
+    listAgents: async () => ({ agents: [agent(workerId, 'worker')] }),
+  } as unknown as ClqnClient;
+  const workerApi = {
+    transitionTask: async (_clan: string, _id: string, action: string, id?: string) => transitions.push([action, id]),
+    task: async () => ({ id: taskId, description: 'Task' }),
+  } as unknown as ClqnClient;
+  const runner = startAgentRunner({
+    api,
+    server,
+    clanId,
+    project: f.directory,
+    spawn: f.spawn,
+    runtimes: async () => ['claude'],
+    agentClient: () => workerApi,
+    workspace: async () => {
+      throw new Error('git fetch failed');
+    },
+  });
+  t.after(() => runner.stop());
+  runner.update(
+    chatState({
+      settings: {
+        approval: 'automatic',
+        tokenLimit: 1000,
+        agentLimit: null,
+        allowedModels: null,
+        commands: 'sandboxed',
+      },
+      usage: { tokens: 0, reserved: 0, agents: 1, snapshot: true },
+      orchestration: { activeHost: 'leader@example.com', backup: false, eligible: false },
+      work: { pending: null, ready: [] },
+      runs: [
+        {
+          messageId,
+          title: 'Broken fix',
           worker: 'Claude Code',
           workerId,
           estimatedTokens: 1,
@@ -989,24 +1101,58 @@ test('a run whose budget runs out while it is claimed waits, then starts when th
           tokens: null,
         },
       ],
-    });
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
-  runner.update(state(900, 1000));
-  await until(() => transitions.length === 1);
-  // The budget runs out while the claim is in flight.
-  runner.update(state(1000, 1000));
-  claim();
+    }),
+  );
+  await until(() => transitions.length === 2);
+  assert.deepEqual(transitions, [
+    ['claim', messageId],
+    ['release', messageId],
+  ]);
+  assert.equal(f.spawned.length, 0);
+  assert.equal(runner.status(), 'Broken fix · git fetch failed');
+});
+
+test('a waiting run whose claim the leader releases never starts or releases it again', async (t) => {
+  const { runner, f, task, transitions, state, settle, first } = await claimedRunWaiting(t);
+  // The leader releases the task. Raising the limit in a state that still shows the claim must not start it.
+  task.claimed = false;
+  task.assigned = false;
+  runner.update(state(1000, 2000, { status: 'running' }));
   await settle();
   assert.equal(f.spawned.length, 0);
-  assert.match(runner.status() ?? '', /Claimed fix waiting · token limit reached/);
-  runner.update(state(1050, 1000));
+  assert.deepEqual(transitions, [
+    ['claim', first],
+    ['claim', first],
+  ]);
+  assert.equal(runner.status(), undefined);
+  // A state that shows the release does not start it either.
+  runner.update(state(1000, 2000, { status: 'released' }));
   await settle();
-  assert.equal(f.spawned.length, 0, 'no agent starts or receives its prompt past the limit');
-  // It stays claimed, and starts once the limit is raised.
-  runner.update(state(1050, 2000));
-  await until(() => f.spawned[0]?.child.input.includes('Claimed task') ?? false);
-  assert.deepEqual(transitions, ['claim']);
-  assert.doesNotMatch(runner.status() ?? '', /waiting/);
+  assert.equal(f.spawned.length, 0);
+  assert.equal(transitions.length, 2);
+});
+
+test('a waiting run replaced by a new approval leaves the new claim alone', async (t) => {
+  const { runner, f, task, transitions, state, settle, first } = await claimedRunWaiting(t);
+  // The leader releases the task and the orchestrator continues it under a new approval for the same worker.
+  task.claimed = false;
+  task.approval = randomUUID();
+  task.assigned = true;
+  const second = task.approval;
+  runner.update(state(1000, 1000, { messageId: second, status: 'queued' }));
+  await settle();
+  assert.equal(f.spawned.length, 0);
+  // The old run checked its claim, found it replaced, and left without releasing anything.
+  assert.deepEqual(transitions, [
+    ['claim', first],
+    ['claim', first],
+  ]);
+  // The new approval starts once the limit is raised, with its own claim and prompt.
+  runner.update(state(1000, 2000, { messageId: second, status: 'queued' }));
+  await until(() => f.spawned[0]?.child.input.includes(`Task for ${second}`) ?? false);
+  assert.deepEqual(transitions.slice(2), [['claim', second]]);
+  assert.equal(task.claimed, true);
+  assert.equal(f.spawned.length, 1);
 });
 
 test('an approved run waits while the member’s token limit is used up, before and while its worktree opens', async (t) => {
