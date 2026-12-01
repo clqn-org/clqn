@@ -193,17 +193,38 @@ export function messageLines(
   return [header, ...body.map((line) => `  ${line}`)];
 }
 
-function compose(view: View, columns: number, paint: Paint) {
-  if (!view.draft) return { line: `${paint('›', 'accent')} ${paint('Message Orchestrator', 'muted')}`, column: 2 };
-  const before = characters(view.draft.slice(0, view.caret));
-  let start = before.length;
-  let occupied = 0;
-  while (start > 0 && occupied + cells(before[start - 1]!) < columns - 3) {
-    occupied += cells(before[--start]!);
+// The draft wraps at the terminal width. Long drafts show the rows around the caret.
+function compose(view: View, columns: number, paint: Paint, maxRows: number) {
+  if (!view.draft)
+    return { lines: [`${paint('›', 'accent')} ${paint('Message Orchestrator', 'muted')}`], row: 0, column: 2 };
+  const limit = Math.max(1, columns - 2);
+  const caret = characters(view.draft.slice(0, view.caret)).length;
+  const rows: string[] = [''];
+  let used = 0;
+  let at = { row: 0, column: 0 };
+  characters(view.draft).forEach((char, index) => {
+    if (used + cells(char) > limit) {
+      rows.push('');
+      used = 0;
+    }
+    if (index === caret) at = { row: rows.length - 1, column: used };
+    rows[rows.length - 1] += char;
+    used += cells(char);
+  });
+  if (caret >= characters(view.draft).length) {
+    if (used >= limit) {
+      rows.push('');
+      used = 0;
+    }
+    at = { row: rows.length - 1, column: used };
   }
-  const left = before.slice(start).join('');
-  const text = left + view.draft.slice(view.caret);
-  return { line: `${paint('›', 'accent')} ${take(text, columns - 2)}`, column: 2 + occupied };
+  const first = Math.max(0, Math.min(at.row - maxRows + 1, rows.length - maxRows));
+  const shown = rows.slice(first, first + maxRows);
+  return {
+    lines: shown.map((row, index) => `${first + index ? ' ' : paint('›', 'accent')} ${row}`),
+    row: at.row - first,
+    column: 2 + at.column,
+  };
 }
 
 function agentsText(agents: SettingsView['agents']) {
@@ -433,7 +454,8 @@ export function chatFrame(view: View): ChatFrame {
       : '',
     notice,
   ].filter(Boolean);
-  const transcriptRows = rows - 8 - attention.length - Number(!right);
+  const composer = compose(view, content, paint, Math.max(1, Math.min(5, rows - 16)));
+  const transcriptRows = rows - 7 - composer.lines.length - attention.length - Number(!right);
   const liveHeight = Math.max(1, transcriptRows);
   const historyHeight = Math.max(1, transcriptRows - Number(rows >= 15));
   // Leave a full page at the top, accounting for the history hint shown while scrolled back.
@@ -475,9 +497,8 @@ export function chatFrame(view: View): ChatFrame {
     );
   }
   lines.push(...attention, rule);
-  const composer = compose(view, content, paint);
-  const composerRow = lines.length;
-  lines.push(composer.line, rule);
+  const composerRow = lines.length + composer.row;
+  lines.push(...composer.lines, rule);
 
   if (state) {
     const { settings, usage } = state;

@@ -3,6 +3,7 @@ import { emitKeypressEvents, type Key } from 'node:readline';
 import {
   ApiError,
   allowedModelsSchema,
+  type ChatAttachmentInput,
   type ChatMessage,
   type ChatMetrics,
   type ChatMetricsWindow,
@@ -10,12 +11,14 @@ import {
   type ChatSettings,
   type ChatState,
   type ClqnClient,
+  chatAttachmentLimit,
   chatPlannerLimitSchema,
   createInvitationSchema,
   type SendChat,
 } from '@clqn/shared';
 import type { AgentChoices } from './agent-runner.js';
 import { orchestratorRuntime, type Runtime, runtimes } from './agent-session.js';
+import { clipboardImage, droppedPaths, filesExist, readAttachment } from './attachments.js';
 import {
   backupHostingField,
   characters,
@@ -136,6 +139,8 @@ export async function runChat(
   let state: ChatState | undefined;
   let draft = '';
   let caret = 0;
+  // Files in the draft. Each is sent only while its placeholder, such as [Image #1], is still in the text.
+  let attachments: { label: string; number: number; file: ChatAttachmentInput }[] = [];
   let scroll = 0;
   let maxScroll = 0;
   const older: ChatMessage[] = [];
@@ -599,6 +604,42 @@ export async function runChat(
     }
   }
 
+  async function attach(read: () => Promise<ChatAttachmentInput | undefined>) {
+    try {
+      const file = await read();
+      if (!file) {
+        notice = 'No image on the clipboard';
+        return;
+      }
+      // Forget files whose placeholder was deleted, then number after the highest one left.
+      attachments = attachments.filter(({ label }) => draft.includes(label));
+      const number = Math.max(0, ...attachments.map((attachment) => attachment.number)) + 1;
+      // Build the label as the draft will store it, so the send-time check finds it.
+      const name = plain(file.name).slice(0, 80);
+      const label = file.type === 'application/pdf' ? `[PDF #${number}: ${name}]` : `[Image #${number}]`;
+      if (draft.length + label.length + 1 > 4000) {
+        notice = 'The draft has no room for another attachment';
+        return;
+      }
+      attachments.push({ label, number, file });
+      edit(`${label} `);
+    } catch (error) {
+      notice = help(error);
+    } finally {
+      draw();
+    }
+  }
+
+  // A pasted path to a file that isn't here, such as one in another repository, stays text.
+  async function attachPaths(paths: string[], text: string) {
+    if (!(await filesExist(paths))) {
+      edit(text);
+      draw();
+      return;
+    }
+    for (const path of paths) await attach(() => readAttachment(path));
+  }
+
   function edit(text: string) {
     const insert = plain(text).slice(0, Math.max(0, 4000 - draft.length));
     draft = draft.slice(0, caret) + insert + draft.slice(caret);
@@ -749,6 +790,8 @@ export async function runChat(
       else if (!key.ctrl && !key.meta && /^[yn]$/i.test(text)) void decide(text.toLowerCase() === 'y');
     } else if (key.ctrl && key.name === 'r' && failed) {
       void flush();
+    } else if (key.ctrl && key.name === 'v') {
+      void attach(() => clipboardImage());
     } else if (key.name === 'escape') {
       reply = undefined;
     } else if (['pageup', 'pagedown', 'up', 'down'].includes(key.name ?? '')) {
@@ -765,14 +808,21 @@ export async function runChat(
         notice = 'Outbox full · Ctrl+R Retry';
         return;
       }
+      const files = attachments.filter(({ label }) => draft.includes(label)).map(({ file }) => file);
+      if (files.length > chatAttachmentLimit.files) {
+        notice = `Attach up to ${chatAttachmentLimit.files} files per message`;
+        return;
+      }
       const force = key.name === 'f';
       outbox.push({
         id: randomUUID(),
         text: draft.trim(),
         ...(reply?.replyTo ? { replyTo: reply.replyTo } : {}),
         ...(force ? { force } : {}),
+        ...(files.length ? { attachments: files } : {}),
       });
       draft = '';
+      attachments = [];
       caret = scroll = 0;
       reply = undefined;
       if (force || !failed) void flush();
@@ -822,8 +872,11 @@ export async function runChat(
     }
     if (paste !== undefined) {
       if (key.name === 'paste-end') {
-        if (state && !setup && !metrics && !reviews && !approvalFocused) edit(paste);
-        else if (setup?.inviteText !== undefined && setup.field === 6) {
+        const paths = droppedPaths(paste);
+        if (state && !setup && !metrics && !reviews && !approvalFocused) {
+          if (paths) void attachPaths(paths, paste);
+          else edit(paste);
+        } else if (setup?.inviteText !== undefined && setup.field === 6) {
           setup.inviteText = ((replaceField ? '' : setup.inviteText) + plain(paste).trim()).slice(0, 254);
           replaceField = false;
         } else if (setup?.field === orchestratorModelField || setup?.field === workerModelsField)
