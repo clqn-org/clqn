@@ -26,6 +26,7 @@ import {
   clip,
   deleteClanField,
   type Frame,
+  hostAgentField,
   messageLines,
   orchestratorModelField,
   painter,
@@ -96,6 +97,7 @@ export interface ChatAgents {
   choices(userId: string): Promise<AgentChoices>;
   choose(off: Runtime[]): Promise<void>;
   setOrchestratorModel(userId: string, runtime: Runtime, model: string): Promise<void>;
+  setOrchestratorRuntime(userId: string, runtime: Runtime): Promise<void>;
   setWorkerModels(userId: string, models: WorkerModel[]): Promise<void>;
   backupHosting(): boolean | undefined;
   setBackupHosting(enabled: boolean): Promise<void>;
@@ -228,7 +230,7 @@ export async function runChat(
     const hosting = state?.orchestration;
     const choices = setup?.agents;
     if (choices && (state ? state.work && hosting?.eligible : info.canStart))
-      return orchestratorRuntime(choices.installed, choices.off, hosting?.backup ?? false);
+      return orchestratorRuntime(choices.installed, choices.off, hosting?.backup ?? false, choices.orchestratorRuntime);
   }
 
   function draw() {
@@ -450,6 +452,8 @@ export async function runChat(
           const model = chosen.orchestratorModels[runtime];
           if (model !== saved.orchestratorModels[runtime]) await agents.setOrchestratorModel(actor.id, runtime, model);
         }
+        if (chosen.orchestratorRuntime && chosen.orchestratorRuntime !== saved.orchestratorRuntime)
+          await agents.setOrchestratorRuntime(actor.id, chosen.orchestratorRuntime);
       }
       await api.joinChat(clanId, settings, controller.signal);
       if (plannerLimit !== undefined && plannerLimit !== originalPlannerLimit) {
@@ -732,6 +736,16 @@ export async function runChat(
       setup.value = { ...setup.value, commands: levels[next % 3]! };
     } else if (setup.field === 5 && ['left', 'right', 'space', 'return'].includes(key.name ?? '')) {
       if (setup.agents?.installed.length) setup.agents = nextChoice(setup.agents, key.name === 'left' ? -1 : 1);
+    } else if (
+      setup.field === hostAgentField &&
+      runtime &&
+      setup.agents &&
+      ['left', 'right', 'space'].includes(key.name ?? '')
+    ) {
+      const { installed, off } = setup.agents;
+      const on = installed.filter((name) => !off.includes(name));
+      const next = on[(on.indexOf(runtime) + (key.name === 'left' ? on.length - 1 : 1)) % on.length];
+      if (next) setup.agents = { ...setup.agents, orchestratorRuntime: next };
     } else if (key.name === 'return') {
       if (setup.inviteText !== undefined && setup.field === 6) void invite();
       else if (setup.field === deleteClanField) void removeClan();

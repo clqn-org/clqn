@@ -25,6 +25,7 @@ import {
   agentOutput,
   agentProfilePath,
   installedRuntimes,
+  orchestratorRuntime,
   readAgentsOff,
   readBackupHosting,
   saveAgentProfile,
@@ -332,6 +333,30 @@ test('the leader hosts only with parallel orchestration and can switch models fo
   assert.equal(leaseIds.length, 1);
   await runner.setOrchestratorModel(userId, 'claude', '');
   assert.deepEqual((await runner.choices(userId)).orchestratorModels, { codex: 'other-runtime-model', claude: '' });
+});
+
+test('the host can choose which installed agent CLI runs the orchestrator', async (t) => {
+  // Codex wins by default; a saved choice wins while it is installed and on.
+  assert.equal(orchestratorRuntime(['codex', 'claude'], [], false), 'codex');
+  assert.equal(orchestratorRuntime(['codex', 'claude'], [], false, 'claude'), 'claude');
+  assert.equal(orchestratorRuntime(['codex', 'claude'], ['claude'], false, 'claude'), 'codex');
+  assert.equal(orchestratorRuntime(['codex'], [], false, 'claude'), 'codex');
+
+  const f = await fixture(t);
+  const runner = startAgentRunner({
+    api: {} as ClqnClient,
+    server,
+    clanId,
+    project: f.directory,
+    spawn: f.spawn,
+    runtimes: async () => ['codex', 'claude'],
+    now: f.now,
+  });
+  t.after(() => runner.stop());
+  assert.equal((await runner.choices(userId)).orchestratorRuntime, undefined);
+  await runner.setOrchestratorRuntime(userId, 'claude');
+  assert.equal((await runner.choices(userId)).orchestratorRuntime, 'claude');
+  assert.equal((await runner.choices(randomUUID())).orchestratorRuntime, undefined, 'the choice is per member');
 });
 
 test('a backup opts in locally and fences lease loss, opt-out and revocation without killing workers', async (t) => {

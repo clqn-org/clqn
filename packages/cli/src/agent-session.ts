@@ -12,7 +12,9 @@ export type Runtime = (typeof runtimes)[number];
 
 export const runtimeNames: Record<Runtime, string> = { claude: 'Claude Code', codex: 'Codex' };
 
-export function orchestratorRuntime(installed: Runtime[], off: Runtime[], backup: boolean) {
+// The host's chosen runtime when it is installed and on; otherwise the first one that is.
+export function orchestratorRuntime(installed: Runtime[], off: Runtime[], backup: boolean, preferred?: Runtime) {
+  if (preferred && installed.includes(preferred) && !off.includes(preferred)) return preferred;
   return installed.find((runtime) => !off.includes(runtime)) ?? (backup ? undefined : installed[0]);
 }
 
@@ -79,6 +81,21 @@ export async function readBackupHosting(server: string, clanId: string, userId: 
 
 export function saveBackupHosting(server: string, clanId: string, userId: string, enabled: boolean): Promise<void> {
   return writePrivateJson(hostingPath('backup-hosting', server, clanId, userId), enabled);
+}
+
+export async function readOrchestratorRuntime(server: string, clanId: string, userId: string) {
+  try {
+    const runtime: unknown = JSON.parse(
+      await readFile(hostingPath('orchestrator-runtime', server, clanId, userId), 'utf8'),
+    );
+    return runtimes.find((name) => name === runtime);
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveOrchestratorRuntime(server: string, clanId: string, userId: string, runtime: Runtime) {
+  return writePrivateJson(hostingPath('orchestrator-runtime', server, clanId, userId), runtime);
 }
 
 const orchestratorModelId = modelIdSchema.refine((model) => !/^-|[\x00-\x1f\x7f-\x9f]/.test(model));

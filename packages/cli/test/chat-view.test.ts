@@ -3,6 +3,7 @@ import test from 'node:test';
 import { type ChatMessage, type ChatState, defaultChatSettings } from '@clqn/shared';
 import {
   chatFrame,
+  hostAgentField,
   messageLines,
   orchestratorModelField,
   painter,
@@ -104,7 +105,12 @@ test('host settings show the orchestrator model and recommend stronger reasoning
   const render = (extra: Partial<Parameters<typeof settingsLines>[0]>) =>
     settingsLines({ ...settings, ...extra }, 65, painter(false), 20, '').join('\n');
   assert.doesNotMatch(render({}), /Host model/);
-  assert.match(render({ orchestratorRuntime: 'codex' }), /› Host model       Default \(Codex\)/);
+  assert.match(render({ orchestratorRuntime: 'codex' }), /Host agent {7}Codex\n› Host model {7}Default/);
+  assert.match(render({ orchestratorRuntime: 'claude' }), /such as opus or sonnet/);
+  assert.match(
+    render({ orchestratorRuntime: 'claude', field: hostAgentField }),
+    /› Host agent {7}Claude Code[\s\S]*choose which agent CLI hosts/,
+  );
   assert.match(render({ orchestratorRuntime: 'claude' }), /A stronger reasoning model is recommended/);
 });
 
@@ -356,7 +362,7 @@ test('a long draft wraps in the composer and keeps the caret on screen', () => {
 
 test('the session action sits alone between the settings and the clan actions', () => {
   assert.deepEqual(settingsGroups(true, true, true, true, true, true), [
-    [0, 1, 2, 3, 4, 5, workerModelsField, orchestratorModelField, plannerLimitField, 9],
+    [0, 1, 2, 3, 4, 5, workerModelsField, hostAgentField, orchestratorModelField, plannerLimitField, 9],
     [7],
     [6, 10, 8],
   ]);
@@ -405,7 +411,7 @@ test('typed settings rows show an inverse caret that follows the cursor', () => 
     settingsLines({ ...settings, ...extra }, 60, paint, 30, '').find((line) => line.includes('\x1b[7m'))!;
   assert.match(row({ caret: 1 }), /a.*\x1b\[7mb.*c/);
   assert.match(row({}), /abc.*\x1b\[7m /);
-  assert.match(row({ field: orchestratorModelField, caret: 0 }), /Host model.*\x1b\[7mg.*pt.*\(Codex\)/);
+  assert.match(row({ field: orchestratorModelField, caret: 0 }), /Host model.*\x1b\[7mg.*pt/);
   // A long value scrolls so the caret stays visible.
   const long = row({ agents: { ...settings.agents, workerModels: `${'x'.repeat(200)}END` } });
   assert.match(long, /END.*\x1b\[7m /);

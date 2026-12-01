@@ -243,6 +243,7 @@ export const deleteClanField = 10;
 export const plannerLimitField = 11;
 export const orchestratorModelField = 12;
 export const workerModelsField = 13;
+export const hostAgentField = 14;
 // Settings, then the session action on its own, then clan and account actions.
 export const settingsGroups = (
   hasInvite: boolean,
@@ -260,7 +261,7 @@ export const settingsGroups = (
     4,
     5,
     ...(hasWorkerModels ? [workerModelsField] : []),
-    ...(hasOrchestratorModel ? [orchestratorModelField] : []),
+    ...(hasOrchestratorModel ? [hostAgentField, orchestratorModelField] : []),
     ...(hasPlanner ? [plannerLimitField] : []),
     ...(hasBackup ? [backupHostingField] : []),
   ],
@@ -324,11 +325,11 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     ],
     5: ['Agents', agentsText(settings.agents)],
     [workerModelsField]: ['Worker models', settings.agents?.workerModels ?? '', 'Off'],
+    ...(runtime ? { [hostAgentField]: ['Host agent', runtimeNames[runtime]] } : {}),
     [orchestratorModelField]: [
       'Host model',
       (runtime && settings.agents?.orchestratorModels[runtime]) ?? '',
       'Default',
-      runtime ? ` (${runtimeNames[runtime]})` : '',
     ],
     [plannerLimitField]: ['Planners', settings.plannerText ?? '', 'Auto'],
     [backupHostingField]: ['Backup hosting', settings.backupHosting ? 'On' : 'Off'],
@@ -347,11 +348,13 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
           ? 'Press Enter to allow or stop backup hosting on this device.'
           : settings.field === plannerLimitField
             ? `Enter a maximum for the clan. Auto allows up to ${defaultPlannerLimit}, depending on available memory.`
-            : settings.field === orchestratorModelField
-              ? 'A stronger reasoning model is recommended. Enter a model ID, or leave it blank for the default. Saving applies to new turns.'
-              : settings.field === workerModelsField
-                ? 'Enter comma-separated source:model IDs, such as deepseek:deepseek-flash. Blank turns configured workers off.'
-                : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
+            : settings.field === hostAgentField
+              ? 'Press ←→ to choose which agent CLI hosts the orchestrator. Saving applies to new turns.'
+              : settings.field === orchestratorModelField
+                ? `A stronger reasoning model is recommended. Enter a model name ${runtime === 'claude' ? '(such as opus or sonnet) ' : ''}or ID that ${runtime ? runtimeNames[runtime] : 'the host agent'} accepts, or leave it blank for its default. Saving applies to new turns.`
+                : settings.field === workerModelsField
+                  ? 'Enter comma-separated source:model IDs, such as deepseek:deepseek-flash. Blank turns configured workers off.'
+                  : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
   const hintLines = wrap(hint, columns).map((line) => paint(line, 'muted'));
   // In the smallest terminals, show the rows around the selected one when they do not all fit.
   const shownRows = Math.max(1, Math.min(fields.length, room - (notice ? 1 : 0)));

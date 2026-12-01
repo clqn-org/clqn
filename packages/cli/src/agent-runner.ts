@@ -30,6 +30,7 @@ import {
   readAgentsOff,
   readBackupHosting,
   readOrchestratorModel,
+  readOrchestratorRuntime,
   readWorkerModels,
   runtimeNames,
   runtimes,
@@ -37,6 +38,7 @@ import {
   saveAgentsOff,
   saveBackupHosting,
   saveOrchestratorModel,
+  saveOrchestratorRuntime,
   saveWorkerModels,
 } from './agent-session.js';
 import { configDirectory, writePrivateJson } from './config.js';
@@ -110,6 +112,8 @@ export interface AgentChoices {
   installed: Runtime[];
   off: Runtime[];
   orchestratorModels: Record<Runtime, string>;
+  // The runtime this member chose to host the orchestrator with; undefined uses the first one on.
+  orchestratorRuntime?: Runtime | undefined;
   workerModels?: string | undefined;
 }
 export interface AgentRunner {
@@ -121,6 +125,7 @@ export interface AgentRunner {
   choices(userId: string): Promise<AgentChoices>;
   choose(off: Runtime[]): Promise<void>;
   setOrchestratorModel(userId: string, runtime: Runtime, model: string): Promise<void>;
+  setOrchestratorRuntime(userId: string, runtime: Runtime): Promise<void>;
   setWorkerModels(userId: string, models: WorkerModel[]): Promise<void>;
   backupHosting(): boolean | undefined;
   setBackupHosting(enabled: boolean): Promise<void>;
@@ -203,11 +208,12 @@ async function prepare(
   backupHosting: boolean,
 ) {
   const { api, clanId, server } = options;
-  const [{ agents }, installed, off, models] = await Promise.all([
+  const [{ agents }, installed, off, models, preferred] = await Promise.all([
     api.listAgents(clanId),
     (options.runtimes ?? installedRuntimes)(),
     readAgentsOff(),
     readWorkerModels(server, clanId, user.id),
+    readOrchestratorRuntime(server, clanId, user.id),
   ]);
   const on = installed.filter((runtime) => !off.includes(runtime));
   // Workers registered from this machine, by the runtime saved with their connection.
@@ -307,7 +313,7 @@ async function prepare(
     throw new Error('Install Claude Code or Codex to run agents. Make sure claude or codex is on PATH.');
   const backup = state.orchestration?.backup ?? false;
   const hosting = canHost(state, backupHosting);
-  const runtime = orchestratorRuntime(installed, off, backup);
+  const runtime = orchestratorRuntime(installed, off, backup, preferred);
   let orchestrator: Connection | undefined;
   if (hosting && runtime) {
     const existing = agents.find(({ role, ownerId }) => role === 'orchestrator' && ownerId === user.id);
@@ -1299,7 +1305,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       );
     },
     async choices(userId) {
-      const [installed, off, models, providerModels] = await Promise.all([
+      const [installed, off, models, providerModels, preferred] = await Promise.all([
         (options.runtimes ?? installedRuntimes)(),
         readAgentsOff(),
         Promise.all(
@@ -1309,11 +1315,13 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           ),
         ),
         readWorkerModels(options.server, options.clanId, userId),
+        readOrchestratorRuntime(options.server, options.clanId, userId),
       ]);
       return {
         installed,
         off,
         orchestratorModels: Object.fromEntries(models) as Record<Runtime, string>,
+        ...(preferred ? { orchestratorRuntime: preferred } : {}),
         workerModels:
           installed.includes('codex') || providerModels.length
             ? providerModels.map(({ id }) => id).join(', ')
@@ -1322,6 +1330,11 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     },
     setOrchestratorModel: (userId, runtime, model) =>
       saveOrchestratorModel(options.server, options.clanId, userId, runtime, model),
+    async setOrchestratorRuntime(userId, runtime) {
+      await saveOrchestratorRuntime(options.server, options.clanId, userId, runtime);
+      // The host keeps its lease; turns that start after the reconnect use the new runtime.
+      reconnect();
+    },
     async setWorkerModels(userId, models) {
       await saveWorkerModels(options.server, options.clanId, userId, models);
       reconnect();
