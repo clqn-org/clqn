@@ -62,6 +62,16 @@ interface Connection {
   provider?: WorkerSource | undefined;
   models?: string[];
 }
+// A worker running on this machine. tokens is what this run has spent, on top of the task's earlier total.
+interface WorkerJob {
+  messageId: string;
+  since: number;
+  child?: ChildProcess;
+  stopped: boolean;
+  earlier: number;
+  tokens: number;
+  limit: AbortController;
+}
 interface HostLease {
   id: string;
   connection: Connection;
@@ -403,11 +413,10 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   const attempted = new Set<string>();
   const modelClaims = new Map<string, number>();
   // Workers running on this machine, by task.
-  // tokens is a running worker's usage that the API has not counted yet.
-  const workers = new Map<
-    string,
-    { messageId: string; since: number; child?: ChildProcess; stopped: boolean; tokens: number }
-  >();
+  const workers = new Map<string, WorkerJob>();
+  // Usage a finished worker reported, kept until the chat state includes it. base is the task's server total
+  // when the run started, and usage the member's total when it finished, for a task the state no longer lists.
+  const reported = new Map<string, { tokens: number; base: number; usage: number }>();
   const publicationRetry = new Map<string, number>();
   const publicationAbort = new AbortController();
   let connections: Awaited<ReturnType<typeof prepare>> | undefined;
@@ -456,11 +465,12 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       signal?: AbortSignal;
       updates?: WorkerUpdates | undefined;
       overLimit?: ((tokens: number) => boolean) | undefined;
+      limit?: AbortSignal | undefined;
       // A worker's job can be stopped while the log opens.
       job?: { stopped: boolean; child?: ChildProcess };
     } = {},
   ) {
-    const { model, commands, instructions, signal, updates, overLimit, job } = launchOptions;
+    const { model, commands, instructions, signal, updates, overLimit, limit, job } = launchOptions;
     const provider = connection.provider;
     const command = agentCommand(connection.runtime, connection.path, {
       project: cwd,
@@ -493,6 +503,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           commands,
           provider,
           overLimit,
+          limit,
         });
         log.write(`\n--- exit ${result.ok ? 'completed' : (result.output.error ?? 'session failed')}\n`);
         return result;
@@ -774,17 +785,20 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     if (connection.provider && choice?.source !== connection.provider) return;
     attempted.add(run.messageId);
     const retryingModelClaim = modelClaims.delete(run.messageId);
-    const job: { messageId: string; since: number; child?: ChildProcess; stopped: boolean; tokens: number } = {
+    // A continued task carries its earlier usage; this run adds to it. Its last run may not be counted yet.
+    const earlier = Math.max(run.tokens ?? 0, reported.get(run.taskId)?.tokens ?? 0);
+    reported.delete(run.taskId);
+    const job: WorkerJob = {
       messageId: run.messageId,
       since: now(),
       stopped: false,
+      earlier,
       tokens: 0,
+      limit: new AbortController(),
     };
     workers.set(run.taskId, job);
     const { clanId } = options;
     const api = agentClient(options, connection.profile);
-    // A continued task carries its earlier usage; this run adds to it.
-    const earlier = run.tokens ?? 0;
     track(
       (async () => {
         let claimed = false;
@@ -811,6 +825,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
                 job.tokens = tokens;
                 return overTokenLimit();
               },
+              limit: job.limit.signal,
               job,
             },
           );
@@ -838,9 +853,11 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
             }
             finished = true;
           }
+          // Count this run until the chat state includes it, even while its publication reports it later.
+          if (usage.tokens > earlier)
+            reported.set(run.taskId, { tokens: usage.tokens, base: earlier, usage: latest?.usage.tokens ?? 0 });
           if (!pending && (usage.tokens > earlier || usage.result))
             await api.reportChatUsage(clanId, run.taskId, usage).catch(() => undefined);
-          job.tokens = 0;
           if (job.stopped && !stopped) problem = `${run.title} stopped · ask the orchestrator to continue it`;
           else if (!ok && !stopped && !problem?.startsWith('Install'))
             problem = `${run.title} failed · ${output.error ?? `see ${join(configDirectory(), 'logs', `worker-${run.taskId}.log`)}`}`;
@@ -868,14 +885,29 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
     );
   }
 
+  // A task's usage on this machine that the latest chat state does not include yet. For a task the state no
+  // longer lists, the member's total growing since the report stands in for the task's own total.
+  function uncounted(taskId: string, tokens: number, base: number, usage?: number) {
+    const run = latest?.runs.find((candidate) => candidate.taskId === taskId);
+    const counted = run
+      ? (run.tokens ?? 0)
+      : base + (usage === undefined ? 0 : Math.max(0, (latest?.usage.tokens ?? 0) - usage));
+    return Math.max(0, tokens - counted);
+  }
+
   // Admission checks the planner's estimate. This checks what running workers actually spend, against the
   // member's current limit, so one run cannot go far past it.
   function overTokenLimit() {
-    const limit = latest?.settings.tokenLimit;
-    if (limit === null || limit === undefined) return false;
     let tokens = latest?.usage.tokens ?? 0;
-    for (const job of workers.values()) tokens += job.tokens;
-    return tokens > limit;
+    for (const [taskId, entry] of reported) {
+      const extra = uncounted(taskId, entry.tokens, entry.base, entry.usage);
+      if (extra) tokens += extra;
+      else reported.delete(taskId);
+    }
+    for (const [taskId, job] of workers)
+      if (!reported.has(taskId)) tokens += uncounted(taskId, job.earlier + job.tokens, job.earlier);
+    const limit = latest?.settings.tokenLimit;
+    return limit !== null && limit !== undefined && tokens > limit;
   }
 
   function stoppable() {
@@ -914,6 +946,8 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
   function update(state: ChatState) {
     if (stopped) return;
     latest = state;
+    // New usage or a lower limit can put running workers over it between their own usage events.
+    if (workers.size && overTokenLimit()) for (const job of workers.values()) job.limit.abort();
     const hosting = canHost(state, backupEnabled ?? false);
     const backup = state.orchestration?.backup ?? false;
     const hostChanged = connections && (connections.hosting !== hosting || connections.backup !== backup);

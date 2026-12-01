@@ -810,6 +810,97 @@ test('a worker that spends past the member’s token limit is stopped and its us
   assert.equal(runner.status(), 'Small fix failed · Stopped at your token limit');
 });
 
+// Two workers under a 1,000-token limit with 800 tokens already reported. The first finishes after 150 tokens.
+async function twoWorkersNearLimit(t: TestContext) {
+  const f = await fixture(t);
+  const workerId = randomUUID();
+  const first = randomUUID();
+  const second = randomUUID();
+  await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'claude' });
+  const transitions = new Map<string, string[]>();
+  const reports: ChatUsage[] = [];
+  const api = {
+    whoami: async () => ({ id: userId, email: 'member@example.com' }),
+    listAgents: async () => ({ agents: [agent(workerId, 'worker')] }),
+  } as unknown as ClqnClient;
+  const workerApi = {
+    transitionTask: async (_clan: string, id: string, action: string) =>
+      transitions.set(id, [...(transitions.get(id) ?? []), action]),
+    task: async (_clan: string, id: string) => ({ id, description: id === first ? 'First task' : 'Second task' }),
+    reportChatUsage: async (_clan: string, _id: string, usage: ChatUsage) => reports.push(usage),
+    chatFollowups: async (_clan: string, _id: string, after: number) => ({ messages: [], next: after }),
+  } as unknown as ClqnClient;
+  const runner = startAgentRunner({
+    api,
+    server,
+    clanId,
+    project: f.directory,
+    spawn: f.spawn,
+    runtimes: async () => ['claude'],
+    agentClient: () => workerApi,
+    workspace: async () => f.directory,
+  });
+  t.after(() => runner.stop());
+  const run = (taskId: string, title: string, tokens: number | null) => ({
+    messageId: randomUUID(),
+    title,
+    worker: 'Claude Code',
+    workerId,
+    estimatedTokens: 1,
+    taskId,
+    status: 'queued' as const,
+    tokens,
+  });
+  const runs = [run(first, 'First fix', null), run(second, 'Second fix', null)];
+  const state = (tokens: number, tokenLimit: number, firstTokens: number | null) =>
+    chatState({
+      settings: { approval: 'automatic', tokenLimit, agentLimit: null, allowedModels: null, commands: 'sandboxed' },
+      usage: { tokens, reserved: 0, agents: 2 },
+      orchestration: { activeHost: 'leader@example.com', backup: false, eligible: false },
+      work: { pending: null, ready: [] },
+      runs: [{ ...runs[0]!, tokens: firstTokens }, runs[1]!],
+    });
+  runner.update(state(800, 1000, null));
+  await until(() => f.spawned.length === 2 && f.spawned.every(({ child }) => child.input));
+  const child = (description: string) => f.spawned.find(({ child }) => child.input.includes(description))!.child;
+  const [a, b] = [child('First task'), child('Second task')];
+  const call = (worker: FakeChild, id: string, tokens: number) =>
+    worker.stdout.write(
+      `${JSON.stringify({ type: 'assistant', message: { id, usage: { input_tokens: tokens, output_tokens: 0 } } })}\n`,
+    );
+  a.stdin.once('end', () => a.finish(0));
+  call(a, 'msg_a', 150);
+  const start = JSON.parse(a.input.trim().split('\n')[0]!);
+  a.stdout.write(
+    `${JSON.stringify({ type: 'result', result: 'Done', user_message_uuids: [start.uuid], usage: { input_tokens: 150 } })}\n`,
+  );
+  await until(() => transitions.get(first)?.length === 2);
+  assert.deepEqual(reports, [{ tokens: 150, result: { id: reports[0]!.result!.id, text: 'Done' } }]);
+  return { runner, second: b, call, state, transitions, secondId: second };
+}
+
+test('a finished worker’s usage counts against the limit until chat state includes it', async (t) => {
+  const { runner, second, call, transitions, secondId } = await twoWorkersNearLimit(t);
+  // The state still shows 800, but 800 + 150 + 100 is over the limit.
+  call(second, 'msg_b', 100);
+  await until(() => transitions.get(secondId)?.length === 2);
+  assert.ok(second.killed);
+  assert.equal(runner.status(), 'Second fix failed · Stopped at your token limit');
+});
+
+test('running workers are rechecked when chat state or the limit changes', async (t) => {
+  const { runner, second, call, state } = await twoWorkersNearLimit(t);
+  call(second, 'msg_b', 40);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(second.killed, false, '800 + 150 + 40 is within the limit');
+  // The state now includes the first worker's 150, which must not count twice.
+  runner.update(state(950, 1000, 150));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(second.killed, false, '950 + 40 is within the limit');
+  runner.update(state(950, 980, 150));
+  await until(() => second.killed);
+});
+
 test('a finished provider worker reuses its PR after a failed report and a restart with the provider disabled', async (t) => {
   const f = await fixture(t);
   const workerId = randomUUID();

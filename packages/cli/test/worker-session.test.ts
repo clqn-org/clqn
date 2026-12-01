@@ -157,6 +157,67 @@ test('a worker that passes the token limit is stopped', async () => {
   assert.deepEqual(output, { tokens: 300, error: 'Stopped at your token limit' });
 });
 
+test('a Claude follow-up adds its usage to the total its previous result reported', async () => {
+  const worker = new Worker();
+  const update = { id: randomUUID(), sequence: 1, text: 'Cover a second test case' };
+  let queued: (typeof update)[] = [];
+  const seen: number[] = [];
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    async updates(after) {
+      const messages = queued.filter(({ sequence }) => sequence > after);
+      return { messages, next: messages.at(-1)?.sequence ?? after };
+    },
+    overLimit(tokens) {
+      seen.push(tokens);
+      return tokens > 110;
+    },
+  });
+  const start = await worker.received(0);
+  queued = [update];
+  await worker.received(1);
+  worker.event({ type: 'assistant', message: { id: 'msg_1', usage: { input_tokens: 50, output_tokens: 10 } } });
+  // A child agent's usage appears only in the session total, so the result reports more than was streamed.
+  worker.event({
+    type: 'result',
+    result: 'First result',
+    user_message_uuids: [start.uuid],
+    is_error: false,
+    usage: { input_tokens: 50, output_tokens: 10 },
+    modelUsage: { sonnet: { inputTokens: 90, outputTokens: 10 } },
+  });
+  worker.event({ type: 'assistant', message: { id: 'msg_2', usage: { input_tokens: 15, output_tokens: 5 } } });
+  const { ok, output } = await result;
+  assert.equal(ok, false);
+  assert.deepEqual(seen, [60, 100, 120]);
+  assert.deepEqual(output, { tokens: 120, text: 'First result', error: 'Stopped at your token limit' });
+});
+
+test('a worker stops when other usage puts the member over the token limit', async () => {
+  const worker = new Worker();
+  const limit = new AbortController();
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    updates: async (after) => ({ messages: [], next: after }),
+    limit: limit.signal,
+  });
+  await worker.received(0);
+  worker.event({ type: 'assistant', message: { id: 'msg_1', usage: { input_tokens: 40, output_tokens: 10 } } });
+  await setTimeout(10);
+  limit.abort();
+  const { ok, output } = await result;
+  assert.equal(ok, false);
+  assert.deepEqual(output, { tokens: 50, error: 'Stopped at your token limit' });
+});
+
 test('Codex steers the active turn and retries a late follow-up in the same thread', async () => {
   const worker = new Worker();
   const update = { id: randomUUID(), sequence: 1, text: 'Cover a second test case' };

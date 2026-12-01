@@ -119,4 +119,4 @@ Tokens are not dollars: cache writes and output cost more per token than plain i
 
 While a task is queued or running, its estimate is reserved against your token limit. When the worker reports usage, the real count replaces the estimate. Finished work with no report counts at its estimate.
 
-The estimate only decides whether a task can start. While your workers run, clqn adds what they have actually used to your reported usage. A worker that takes the total past your token limit is stopped, and its usage is still reported. Ask the orchestrator to continue the task after you raise your limit.
+The estimate only decides whether a task can start. While your workers run, clqn adds what they have actually used to your reported usage. A worker that takes the total past your token limit is stopped, and its usage is still reported. Lowering your limit below what you have used stops running workers too. Ask the orchestrator to continue the task after you raise your limit.
