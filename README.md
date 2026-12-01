@@ -4,7 +4,7 @@
 </picture>
 
 <p align="center">
-  <a href="https://clqn.org/">clqn.org</a> · <a href="https://clqn.org/download.html">Download</a> · <a href="https://clqn.org/docs/">Documentation</a>
+  <a href="https://clqn.org/">clqn.org</a> · <a href="https://www.npmjs.com/package/clqn-cli">npm</a> · <a href="https://clqn.org/download.html">Download</a> · <a href="https://clqn.org/docs/">Documentation</a>
 </p>
 
 <p align="center">
