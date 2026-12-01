@@ -12,7 +12,9 @@ export type Runtime = (typeof runtimes)[number];
 
 export const runtimeNames: Record<Runtime, string> = { claude: 'Claude Code', codex: 'Codex' };
 
-export function orchestratorRuntime(installed: Runtime[], off: Runtime[], backup: boolean) {
+// The host's chosen runtime when it is installed and on; otherwise the first one that is.
+export function orchestratorRuntime(installed: Runtime[], off: Runtime[], backup: boolean, preferred?: Runtime) {
+  if (preferred && installed.includes(preferred) && !off.includes(preferred)) return preferred;
   return installed.find((runtime) => !off.includes(runtime)) ?? (backup ? undefined : installed[0]);
 }
 
@@ -81,6 +83,21 @@ export function saveBackupHosting(server: string, clanId: string, userId: string
   return writePrivateJson(hostingPath('backup-hosting', server, clanId, userId), enabled);
 }
 
+export async function readOrchestratorRuntime(server: string, clanId: string, userId: string) {
+  try {
+    const runtime: unknown = JSON.parse(
+      await readFile(hostingPath('orchestrator-runtime', server, clanId, userId), 'utf8'),
+    );
+    return runtimes.find((name) => name === runtime);
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveOrchestratorRuntime(server: string, clanId: string, userId: string, runtime: Runtime) {
+  return writePrivateJson(hostingPath('orchestrator-runtime', server, clanId, userId), runtime);
+}
+
 const orchestratorModelId = modelIdSchema.refine((model) => !/^-|[\x00-\x1f\x7f-\x9f]/.test(model));
 
 export async function readOrchestratorModel(server: string, clanId: string, userId: string, runtime: Runtime) {
@@ -92,6 +109,14 @@ export async function readOrchestratorModel(server: string, clanId: string, user
   }
 }
 
+// Throws when the text cannot be saved as a host model; blank means the CLI's default.
+export function checkOrchestratorModel(text: string) {
+  const model = text.trim();
+  if (model && !orchestratorModelId.safeParse(model).success)
+    throw new Error('Enter a model ID without spaces, or leave it blank for the default');
+  return model;
+}
+
 export async function saveOrchestratorModel(
   server: string,
   clanId: string,
@@ -99,9 +124,7 @@ export async function saveOrchestratorModel(
   runtime: Runtime,
   text: string,
 ) {
-  const model = text.trim();
-  if (model && !orchestratorModelId.safeParse(model).success)
-    throw new Error('Enter a model ID without spaces, or leave it blank for the default');
+  const model = checkOrchestratorModel(text);
   await writePrivateJson(hostingPath(`orchestrator-model/${runtime}`, server, clanId, userId), model || null);
 }
 

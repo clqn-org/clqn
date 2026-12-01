@@ -3,11 +3,14 @@ import test from 'node:test';
 import { type ChatMessage, type ChatState, defaultChatSettings } from '@clqn/shared';
 import {
   chatFrame,
+  hostAgentField,
   messageLines,
   orchestratorModelField,
   painter,
+  picksClaudeAlias,
   plannerLimitField,
   settingsFields,
+  settingsGroups,
   settingsLines,
   threaded,
   workerModelsField,
@@ -68,7 +71,7 @@ test('queued and processing messages shimmer until the orchestrator answers', ()
   assert.doesNotMatch(messageLines({ ...processing, status: 'handled' }, 60, 'me', paint, 3)[0]!, /\x1b\[97m/);
 });
 
-test('parallel planning is editable above Save settings and displays Auto for a blank value', () => {
+test('parallel planning is editable above Save settings and displays the default 5 for a blank value', () => {
   const settings = {
     value: defaultChatSettings,
     tokenText: '',
@@ -79,15 +82,15 @@ test('parallel planning is editable above Save settings and displays Auto for a 
     field: plannerLimitField,
     action: 'Save settings',
   };
-  assert.deepEqual(settingsFields(true, false, true, true).slice(-4), [plannerLimitField, 7, 10, 8]);
-  assert.doesNotMatch(settingsLines(settings, 60, painter(false), 12, '').join('\n'), /Planners/);
+  assert.deepEqual(settingsFields(true, false, true, true).slice(-5), [plannerLimitField, 7, 6, 10, 8]);
+  assert.doesNotMatch(settingsLines(settings, 60, painter(false), 12, '').join('\n'), /Planner limit/);
   for (const [input, label] of [
-    ['', 'Auto'],
+    ['', '5'],
     ['7', '7'],
   ] as const) {
     const lines = settingsLines({ ...settings, plannerText: input }, 60, painter(false), 10, '');
     assert.ok(lines.length <= 10);
-    assert.ok(lines.includes(`› Planners         ${label}`));
+    assert.ok(lines.some((line) => line.trimEnd() === `› Planner limit    ${label}`));
   }
 });
 
@@ -103,7 +106,13 @@ test('host settings show the orchestrator model and recommend stronger reasoning
   const render = (extra: Partial<Parameters<typeof settingsLines>[0]>) =>
     settingsLines({ ...settings, ...extra }, 65, painter(false), 20, '').join('\n');
   assert.doesNotMatch(render({}), /Host model/);
-  assert.match(render({ orchestratorRuntime: 'codex' }), /› Host model       Default \(Codex\)/);
+  assert.match(render({ orchestratorRuntime: 'codex' }), /Host agent {7}Codex\n› Host model {7}Default/);
+  assert.match(render({ orchestratorRuntime: 'claude' }), /←→ to pick, or type a\s+model ID/);
+  assert.match(render({ orchestratorRuntime: 'codex' }), /blank for your Codex\s+default/);
+  assert.match(
+    render({ orchestratorRuntime: 'claude', field: hostAgentField }),
+    /› Host agent {7}Claude Code[\s\S]*choose which agent CLI hosts/,
+  );
   assert.match(render({ orchestratorRuntime: 'claude' }), /A stronger reasoning model is recommended/);
 });
 
@@ -351,4 +360,132 @@ test('a long draft wraps in the composer and keeps the caret on screen', () => {
   const start = chatFrame({ ...view, draft, caret: 0 });
   assert.ok(frame.cursor && start.cursor && frame.cursor.row > start.cursor.row);
   assert.equal(start.cursor.column, frame.lines[start.cursor.row]!.indexOf('word'));
+});
+
+test('the session action sits alone between the settings and the clan actions', () => {
+  assert.deepEqual(settingsGroups(true, true, true, true, true, true), [
+    [0, 1, 2, 3, 4, 5, workerModelsField, hostAgentField, orchestratorModelField, plannerLimitField, 9],
+    [7],
+    [6, 10, 8],
+  ]);
+  assert.deepEqual(settingsGroups(false, false), [[0, 1, 2, 3, 4, 5], [6], [7]]);
+  const lines = settingsLines(
+    {
+      value: defaultChatSettings,
+      tokenText: '',
+      agentText: '',
+      modelText: '',
+      inviteText: '',
+      deleteText: '',
+      field: 7,
+      action: 'Start session',
+    },
+    60,
+    painter(false),
+    30,
+    '',
+  );
+  const at = (text: RegExp) => lines.findIndex((line) => text.test(line));
+  assert.equal(lines[at(/Start session/) - 1], '');
+  assert.equal(lines[at(/Start session/) + 1], '');
+  assert.equal(lines[at(/Invite/) + 1], '  Delete clan      Type the clan name');
+  assert.equal(lines[at(/Delete clan/) + 1], '  Sign out');
+});
+
+test('typed settings rows show an inverse caret that follows the cursor', () => {
+  const paint = painter(true);
+  const settings = {
+    value: defaultChatSettings,
+    tokenText: '',
+    agentText: '',
+    modelText: '',
+    field: workerModelsField,
+    action: 'Save settings',
+    orchestratorRuntime: 'codex' as const,
+    agents: {
+      installed: ['codex' as const],
+      off: [],
+      orchestratorModels: { codex: 'gpt', claude: '' },
+      workerModels: 'abc',
+    },
+  };
+  const row = (extra: Partial<Parameters<typeof settingsLines>[0]>) =>
+    settingsLines({ ...settings, ...extra }, 60, paint, 30, '').find((line) => line.includes('\x1b[7m'))!;
+  assert.match(row({ caret: 1 }), /a.*\x1b\[7mb.*c/);
+  assert.match(row({}), /abc.*\x1b\[7m /);
+  assert.match(row({ field: orchestratorModelField, caret: 0 }), /Host model.*\x1b\[7mg.*pt/);
+  // A long value scrolls so the caret stays visible.
+  const long = row({ agents: { ...settings.agents, workerModels: `${'x'.repeat(200)}END` } });
+  assert.match(long, /END.*\x1b\[7m /);
+  assert.doesNotMatch(row({ field: 0 }) ?? '', /\x1b\[7m/);
+});
+
+test('Claude Code host models cycle short names with ←→ until a full ID is typed', () => {
+  assert.ok(picksClaudeAlias(orchestratorModelField, 'claude', ''));
+  assert.ok(picksClaudeAlias(orchestratorModelField, 'claude', 'sonnet'));
+  assert.ok(!picksClaudeAlias(orchestratorModelField, 'claude', 'claude-opus-4-8'));
+  assert.ok(!picksClaudeAlias(orchestratorModelField, 'codex', ''));
+  assert.ok(!picksClaudeAlias(workerModelsField, 'claude', ''));
+  const keys = (model: string, runtime: 'claude' | 'codex' = 'claude') =>
+    settingsLines(
+      {
+        value: defaultChatSettings,
+        tokenText: '',
+        agentText: '',
+        modelText: '',
+        field: orchestratorModelField,
+        action: 'Save settings',
+        orchestratorRuntime: runtime,
+        agents: { installed: [runtime], off: [], orchestratorModels: { codex: model, claude: model } },
+      },
+      90,
+      painter(false),
+      30,
+      '',
+    ).find((line) => line.startsWith('↑↓'));
+  assert.match(keys('opus')!, /←→ Change/);
+  assert.match(keys('claude-opus-4-8')!, /←→ Cursor/);
+  assert.match(keys('', 'codex')!, /←→ Cursor/);
+});
+
+test('a wide character under the caret keeps the settings row within its width', () => {
+  const row = settingsLines(
+    {
+      value: defaultChatSettings,
+      tokenText: '',
+      agentText: '',
+      modelText: `${'m'.repeat(80)}界`,
+      field: 3,
+      caret: 80,
+      action: 'Save settings',
+    },
+    40,
+    painter(false),
+    30,
+    '',
+  ).find((line) => line.startsWith('› Models'))!;
+  assert.ok(width(row) <= 40);
+  assert.match(row, /界$/);
+});
+
+test('the Claude Code Host model hint follows whether ←→ picks or moves the caret', () => {
+  const hint = (model: string) =>
+    settingsLines(
+      {
+        value: defaultChatSettings,
+        tokenText: '',
+        agentText: '',
+        modelText: '',
+        field: orchestratorModelField,
+        action: 'Save settings',
+        orchestratorRuntime: 'claude',
+        agents: { installed: ['claude'], off: [], orchestratorModels: { codex: '', claude: model } },
+      },
+      120,
+      painter(false),
+      30,
+      '',
+    ).join('\n');
+  assert.match(hint('opus'), /←→ to pick, or type a model ID/);
+  assert.match(hint('claude-opus-4-8'), /Type a model ID, or clear it to pick with ←→/);
 });

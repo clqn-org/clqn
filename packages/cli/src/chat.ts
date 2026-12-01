@@ -17,23 +17,27 @@ import {
   type SendChat,
 } from '@clqn/shared';
 import type { AgentChoices } from './agent-runner.js';
-import { orchestratorRuntime, type Runtime, runtimes } from './agent-session.js';
+import { checkOrchestratorModel, orchestratorRuntime, type Runtime, runtimes } from './agent-session.js';
 import { clipboardImage, droppedPaths, filesExist, readAttachment } from './attachments.js';
 import {
   backupHostingField,
   characters,
   chatFrame,
+  claudeModelAliases,
   clip,
   deleteClanField,
   type Frame,
+  hostAgentField,
   messageLines,
   orchestratorModelField,
   painter,
+  picksClaudeAlias,
   plain,
   plannerLimitField,
   type StopTarget,
   settingsFields,
   settingsLines,
+  settingText,
   threaded,
   transcriptColumns,
   workerModelsField,
@@ -62,7 +66,7 @@ const models = (text: string) => {
 const parallelPlanning = (text: string) => {
   if (!text || /^auto$/i.test(text)) return null;
   const parsed = chatPlannerLimitSchema.safeParse(/^\d+$/.test(text) ? Number(text) : undefined);
-  if (!parsed.success) throw new Error('Planners must be a positive whole number or Auto');
+  if (!parsed.success) throw new Error('Planner limit must be a positive whole number, or blank for the default');
   return parsed.data;
 };
 
@@ -95,6 +99,7 @@ export interface ChatAgents {
   choices(userId: string): Promise<AgentChoices>;
   choose(off: Runtime[]): Promise<void>;
   setOrchestratorModel(userId: string, runtime: Runtime, model: string): Promise<void>;
+  setOrchestratorRuntime(userId: string, runtime: Runtime): Promise<void>;
   setWorkerModels(userId: string, models: WorkerModel[]): Promise<void>;
   backupHosting(): boolean | undefined;
   setBackupHosting(enabled: boolean): Promise<void>;
@@ -135,7 +140,6 @@ export async function runChat(
   let saved: AgentChoices | undefined;
   void loadChoices();
   let result: ChatResult = 'quit';
-  let replaceField = true;
   let state: ChatState | undefined;
   let draft = '';
   let caret = 0;
@@ -228,7 +232,7 @@ export async function runChat(
     const hosting = state?.orchestration;
     const choices = setup?.agents;
     if (choices && (state ? state.work && hosting?.eligible : info.canStart))
-      return orchestratorRuntime(choices.installed, choices.off, hosting?.backup ?? false);
+      return orchestratorRuntime(choices.installed, choices.off, hosting?.backup ?? false, choices.orchestratorRuntime);
   }
 
   function draw() {
@@ -433,30 +437,55 @@ export async function runChat(
         }
       }
       const { value, tokenText, agentText, modelText, plannerText, originalPlannerLimit } = setup;
-      const plannerLimit = plannerText === undefined ? undefined : parallelPlanning(plannerText);
+      // A row that fails to parse is selected so its error and its text are on screen together.
+      const current = setup;
+      // Checks run in display order, so the first bad row on screen is the one selected.
+      const check = async <T>(field: number, parse: () => T | Promise<T>, runtime?: Runtime) => {
+        try {
+          return await parse();
+        } catch (error) {
+          current.field = field;
+          current.caret = undefined;
+          // A host model that failed for the other runtime is only on screen with that runtime selected.
+          if (runtime && current.agents) current.agents = { ...current.agents, orchestratorRuntime: runtime };
+          throw error;
+        }
+      };
       const settings = {
         ...value,
-        tokenLimit: numeric(tokenText),
-        agentLimit: numeric(agentText),
-        allowedModels: models(modelText),
+        tokenLimit: await check(1, () => numeric(tokenText)),
+        agentLimit: await check(2, () => numeric(agentText)),
+        allowedModels: await check(3, () => models(modelText)),
       };
       const chosen = setup.agents;
       const workerModels =
         chosen?.workerModels !== undefined && chosen.workerModels !== saved?.workerModels
-          ? parseWorkerModels(chosen.workerModels)
+          ? await check(workerModelsField, () => parseWorkerModels(chosen.workerModels!))
           : undefined;
-      if (chosen && agents && saved) {
-        for (const runtime of runtimes) {
-          const model = chosen.orchestratorModels[runtime];
-          if (model !== saved.orchestratorModels[runtime]) await agents.setOrchestratorModel(actor.id, runtime, model);
-        }
-      }
+      // Local host choices are checked now but saved only after the server accepts the settings.
+      const hostModels = runtimes.filter(
+        (runtime) => chosen && saved && chosen.orchestratorModels[runtime] !== saved.orchestratorModels[runtime],
+      );
+      for (const runtime of hostModels)
+        await check(orchestratorModelField, () => checkOrchestratorModel(chosen!.orchestratorModels[runtime]), runtime);
+      // The member's Models limit covers the orchestrator they host, as it does their workers.
+      const host = modelRuntime();
+      if (host && settings.allowedModels && !settings.allowedModels.includes(chosen!.orchestratorModels[host].trim()))
+        await check(orchestratorModelField, () => {
+          throw new Error('Host model must be one of your allowed Models');
+        });
+      const plannerLimit =
+        plannerText === undefined ? undefined : await check(plannerLimitField, () => parallelPlanning(plannerText));
       await api.joinChat(clanId, settings, controller.signal);
       if (plannerLimit !== undefined && plannerLimit !== originalPlannerLimit) {
         await api.setChatPlannerLimit(clanId, plannerLimit, controller.signal);
         setup.originalPlannerLimit = plannerLimit;
       }
       if (chosen && agents) {
+        for (const runtime of hostModels)
+          await agents.setOrchestratorModel(actor.id, runtime, chosen.orchestratorModels[runtime]);
+        if (chosen.orchestratorRuntime && chosen.orchestratorRuntime !== saved?.orchestratorRuntime)
+          await agents.setOrchestratorRuntime(actor.id, chosen.orchestratorRuntime);
         if (workerModels) await agents.setWorkerModels(actor.id, workerModels);
         if (chosen.off.join() !== saved?.off.join()) await agents.choose(chosen.off);
         saved = chosen;
@@ -560,7 +589,7 @@ export async function runChat(
       const { email } = await api.createInvitation(clanId, parsed.data.email);
       notice = `Invited ${email}. They run clqn and choose View clan invites.`;
       setup.inviteText = '';
-      replaceField = true;
+      setup.caret = undefined;
     } catch (error) {
       notice = help(error);
     } finally {
@@ -646,6 +675,48 @@ export async function runChat(
     caret += insert.length;
   }
 
+  // Typed rows: which characters each accepts and how long it may grow.
+  function textRule(field: number) {
+    if (field === 1 || field === 2) return { allowed: /^[0-9none∞]+$/i, max: 16 };
+    if (field === plannerLimitField) return { allowed: /^[0-9auto]+$/i, max: 16 };
+    if (field === 6) return { allowed: /^[^\s\x00-\x1f\x7f-\x9f]+$/, max: 254 };
+    const max = { 3: 1000, [deleteClanField]: 100, [orchestratorModelField]: 200, [workerModelsField]: 3300 }[field];
+    return { allowed: /^[^\x00-\x1f\x7f-\x9f]+$/, max: max ?? 0 };
+  }
+
+  function setText(current: Setup, field: number, value: string) {
+    const runtime = modelRuntime();
+    if (field === 1) current.tokenText = value;
+    else if (field === 2) current.agentText = value;
+    else if (field === 3) current.modelText = value;
+    else if (field === 6) current.inviteText = value;
+    else if (field === deleteClanField) current.deleteText = value;
+    else if (field === plannerLimitField) current.plannerText = value;
+    else if (field === workerModelsField && current.agents) current.agents = { ...current.agents, workerModels: value };
+    else if (field === orchestratorModelField && runtime && current.agents)
+      current.agents = {
+        ...current.agents,
+        orchestratorModels: { ...current.agents.orchestratorModels, [runtime]: value },
+      };
+  }
+
+  // Inserts typed or pasted text at the caret of the selected row; returns false if the row is not typed into.
+  function typeText(text: string) {
+    if (!setup) return false;
+    const value = settingText(setup, setup.field, modelRuntime());
+    if (value === undefined) return false;
+    const { allowed, max } = textRule(setup.field);
+    if (!text || !allowed.test(text)) return true;
+    const chars = characters(value);
+    const at = Math.min(setup.caret ?? chars.length, chars.length);
+    // Caps count UTF-16 code units, as the API does, and drop whole characters to fit.
+    const insert = characters(text);
+    while (insert.length && value.length + insert.join('').length > max) insert.pop();
+    setText(setup, setup.field, [...chars.slice(0, at), ...insert, ...chars.slice(at)].join(''));
+    setup.caret = at + insert.length;
+    return true;
+  }
+
   function setupKey(text: string, key: Key) {
     if (!setup || busy) return;
     if (!state && options?.page && terminalSizeNotice(columns(), rows())) return;
@@ -658,16 +729,40 @@ export async function runChat(
       runtime !== undefined,
       setup.agents?.workerModels !== undefined,
     );
+    const value = settingText(setup, setup.field, runtime);
+    const chars = characters(value ?? '');
+    const caret = Math.min(setup.caret ?? chars.length, chars.length);
+    const move = (change: number) => {
+      setup!.field = fields[(fields.indexOf(setup!.field) + fields.length + change) % fields.length]!;
+      setup!.caret = undefined;
+    };
     if (key.name === 'escape') {
       if (!state) {
         if (options?.page) result = 'back';
         stop();
       } else setup = undefined;
     } else if (key.name === 'tab' || key.name === 'up' || key.name === 'down') {
-      const change = key.name === 'up' || key.shift ? -1 : 1;
-      const index = fields.indexOf(setup.field);
-      setup.field = fields[(index + fields.length + change) % fields.length]!;
-      replaceField = true;
+      move(key.name === 'up' || key.shift ? -1 : 1);
+    } else if ((key.name === 'left' || key.name === 'right') && picksClaudeAlias(setup.field, runtime, value)) {
+      const at = claudeModelAliases.indexOf(value!.trim());
+      const next =
+        claudeModelAliases[
+          (at + (key.name === 'left' ? -1 : 1) + claudeModelAliases.length) % claudeModelAliases.length
+        ]!;
+      setText(setup, setup.field, next);
+      setup.caret = undefined;
+    } else if (value !== undefined && key.name !== 'return') {
+      if (key.name === 'left') setup.caret = Math.max(0, caret - 1);
+      else if (key.name === 'right') setup.caret = Math.min(chars.length, caret + 1);
+      else if (key.name === 'home' || (key.ctrl && key.name === 'a')) setup.caret = 0;
+      else if (key.name === 'end' || (key.ctrl && key.name === 'e')) setup.caret = chars.length;
+      else if (key.name === 'backspace' && caret > 0) {
+        setText(setup, setup.field, [...chars.slice(0, caret - 1), ...chars.slice(caret)].join(''));
+        setup.caret = caret - 1;
+      } else if (key.name === 'delete' && caret < chars.length) {
+        setText(setup, setup.field, [...chars.slice(0, caret), ...chars.slice(caret + 1)].join(''));
+        setup.caret = caret;
+      } else if (!key.ctrl && !key.meta) typeText(text);
     } else if (setup.field === 0 && ['left', 'right', 'space', 'return'].includes(key.name ?? '')) {
       setup.value = { ...setup.value, approval: setup.value.approval === 'manual' ? 'automatic' : 'manual' };
     } else if (setup.field === 4 && ['left', 'right', 'space', 'return'].includes(key.name ?? '')) {
@@ -676,69 +771,25 @@ export async function runChat(
       setup.value = { ...setup.value, commands: levels[next % 3]! };
     } else if (setup.field === 5 && ['left', 'right', 'space', 'return'].includes(key.name ?? '')) {
       if (setup.agents?.installed.length) setup.agents = nextChoice(setup.agents, key.name === 'left' ? -1 : 1);
-    } else if (setup.inviteText !== undefined && setup.field === 6) {
-      if (key.name === 'return') void invite();
-      else if (key.name === 'backspace') {
-        setup.inviteText = setup.inviteText.slice(0, -1);
-        replaceField = false;
-      } else if (text && /^[^\s\x00-\x1f\x7f-\x9f]+$/.test(text) && !key.ctrl && !key.meta) {
-        setup.inviteText = ((replaceField ? '' : setup.inviteText) + text).slice(0, 254);
-        replaceField = false;
-      }
-    } else if (setup.deleteText !== undefined && setup.field === deleteClanField) {
-      if (key.name === 'return') void removeClan();
-      else if (key.name === 'backspace') {
-        setup.deleteText = setup.deleteText.slice(0, -1);
-        replaceField = false;
-      } else if (text && /^[^\x00-\x1f\x7f-\x9f]+$/.test(text) && !key.ctrl && !key.meta) {
-        setup.deleteText = ((replaceField ? '' : setup.deleteText) + text).slice(0, 100);
-        replaceField = false;
-      }
+    } else if (
+      setup.field === hostAgentField &&
+      runtime &&
+      setup.agents &&
+      ['left', 'right', 'space'].includes(key.name ?? '')
+    ) {
+      const { installed, off } = setup.agents;
+      const on = installed.filter((name) => !off.includes(name));
+      const next = on[(on.indexOf(runtime) + (key.name === 'left' ? on.length - 1 : 1)) % on.length];
+      if (next) setup.agents = { ...setup.agents, orchestratorRuntime: next };
     } else if (key.name === 'return') {
-      if (setup.field === backupHostingField) void toggleBackupHosting();
+      if (setup.inviteText !== undefined && setup.field === 6) void invite();
+      else if (setup.field === deleteClanField) void removeClan();
+      else if (setup.field === backupHostingField) void toggleBackupHosting();
       else if (setup.field === settingsRows(setup) - 2) void save();
       else if (setup.field === settingsRows(setup) - 1) {
         result = 'sign-out';
         stop();
-      } else {
-        setup.field = fields[(fields.indexOf(setup.field) + 1) % fields.length]!;
-        replaceField = true;
-      }
-    } else if (setup.field === workerModelsField && setup.agents?.workerModels !== undefined) {
-      let models = setup.agents.workerModels;
-      if (key.name === 'backspace') models = models.slice(0, -1);
-      else if (text && /^[^\x00-\x1f\x7f-\x9f]+$/.test(text) && !key.ctrl && !key.meta)
-        models = ((replaceField ? '' : models) + text).slice(0, 3300);
-      else return;
-      setup.agents = { ...setup.agents, workerModels: models };
-      replaceField = false;
-    } else if (setup.field === orchestratorModelField && runtime && setup.agents) {
-      const choices = setup.agents;
-      let model = choices.orchestratorModels[runtime];
-      if (key.name === 'backspace') model = model.slice(0, -1);
-      else if (text && /^[^\x00-\x1f\x7f-\x9f]+$/.test(text) && !key.ctrl && !key.meta)
-        model = ((replaceField ? '' : model) + text).slice(0, 200);
-      else return;
-      setup.agents = { ...choices, orchestratorModels: { ...choices.orchestratorModels, [runtime]: model } };
-      replaceField = false;
-    } else if ((setup.field >= 1 && setup.field <= 3) || setup.field === plannerLimitField) {
-      const field =
-        setup.field === plannerLimitField
-          ? 'plannerText'
-          : (['tokenText', 'agentText', 'modelText'] as const)[setup.field - 1]!;
-      const allowed =
-        field === 'plannerText'
-          ? /^[0-9auto]+$/i
-          : field === 'modelText'
-            ? /^[^\x00-\x1f\x7f-\x9f]+$/
-            : /^[0-9none∞]+$/i;
-      if (key.name === 'backspace') {
-        setup[field] = (setup[field] ?? '').slice(0, -1);
-        replaceField = false;
-      } else if (text && allowed.test(text) && !key.ctrl && !key.meta) {
-        setup[field] = ((replaceField ? '' : (setup[field] ?? '')) + text).slice(0, field === 'modelText' ? 1000 : 16);
-        replaceField = false;
-      }
+      } else move(1);
     }
   }
 
@@ -876,11 +927,7 @@ export async function runChat(
         if (state && !setup && !metrics && !reviews && !approvalFocused) {
           if (paths) void attachPaths(paths, paste);
           else edit(paste);
-        } else if (setup?.inviteText !== undefined && setup.field === 6) {
-          setup.inviteText = ((replaceField ? '' : setup.inviteText) + plain(paste).trim()).slice(0, 254);
-          replaceField = false;
-        } else if (setup?.field === orchestratorModelField || setup?.field === workerModelsField)
-          setupKey(paste.trim(), {});
+        } else if (setup && !busy) typeText(plain(paste).trim());
         paste = undefined;
         draw();
       } else if (paste.length < 4000) {
