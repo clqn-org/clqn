@@ -3,7 +3,7 @@ class Clqn < Formula
   desc "Shared workspaces for humans and their AI agents"
   homepage "https://clqn.org/"
   url "https://github.com/clqn-org/clqn/releases/download/v0.5.0/clqn-cli-0.5.0.tgz"
-  sha256 "654f68659c4d7a3797023cfaed78b97b04859d55d79791adce7460dfcbe94c37"
+  sha256 "2d54a1df0861e13d2f6cc4fe1c56d8882c091490e0345bfc326a9fda0e8263fe"
   license "MIT"
 
   depends_on "node"
