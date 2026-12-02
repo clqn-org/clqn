@@ -335,6 +335,59 @@ test('the leader hosts only with parallel orchestration and can switch models fo
   assert.deepEqual((await runner.choices(userId)).orchestratorModels, { codex: 'other-runtime-model', claude: '' });
 });
 
+test('the host model must be one of the member allowed models before a turn starts', async (t) => {
+  const f = await fixture(t);
+  const listed: ReturnType<typeof agent>[] = [];
+  const api = {
+    whoami: async () => ({ id: userId, email: 'lead@example.com' }),
+    listAgents: async () => ({ agents: listed }),
+    registerAgent: async (_clan: string, name: string, role: 'worker' | 'orchestrator') => {
+      const connected = { ...agent(randomUUID(), role), name };
+      listed.push(connected);
+      return { agent: connected, token: token(role === 'worker' ? 'w' : 'o') };
+    },
+  } as unknown as ClqnClient;
+  const message = memberMessage('Fix the links');
+  let inboxes = 0;
+  const hostApi = {
+    heartbeatChatLease: async () => ({ active: true }),
+    releaseChatLease: async () => ({ active: false }),
+    chatInbox: async () => {
+      inboxes++;
+      return { next: message, pickId: randomUUID(), messages: [], held: [] };
+    },
+    listAgents: async () => ({ agents: listed }),
+    routeChat: async () => undefined,
+  } as unknown as ClqnClient;
+  const runner = startAgentRunner({
+    api,
+    server,
+    clanId,
+    project: f.directory,
+    spawn: f.spawn,
+    runtimes: async () => ['claude'],
+    now: f.now,
+    agentClient: () => hostApi,
+  });
+  t.after(() => runner.stop());
+  await runner.setOrchestratorModel(userId, 'claude', 'opus');
+  const limited = (allowedModels: string[]) =>
+    hostingState(message.id, {
+      settings: { approval: 'manual', tokenLimit: null, agentLimit: null, allowedModels, commands: 'sandboxed' },
+    });
+
+  runner.update(limited(['sonnet']));
+  await until(() => inboxes === 1);
+  await until(() => runner.status() !== 'Routing message');
+  assert.equal(f.spawned.length, 0, 'a host model outside the limit never runs');
+
+  f.advance(10_000);
+  runner.update(limited(['sonnet', 'opus']));
+  await until(() => f.spawned.length === 1);
+  const run = f.spawned[0]!;
+  assert.equal(run.args[run.args.indexOf('--model') + 1], 'opus');
+});
+
 test('the host can choose which installed agent CLI runs the orchestrator', async (t) => {
   // Codex wins by default; a saved choice wins while it is installed and on.
   assert.equal(orchestratorRuntime(['codex', 'claude'], [], false), 'codex');

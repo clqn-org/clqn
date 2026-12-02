@@ -17,7 +17,7 @@ import {
   type SendChat,
 } from '@clqn/shared';
 import type { AgentChoices } from './agent-runner.js';
-import { checkOrchestratorModel, orchestratorRuntime, type Runtime, runtimes } from './agent-session.js';
+import { checkOrchestratorModel, orchestratorRuntime, type Runtime, runtimeNames, runtimes } from './agent-session.js';
 import { clipboardImage, droppedPaths, filesExist, readAttachment } from './attachments.js';
 import {
   backupHostingField,
@@ -446,8 +446,10 @@ export async function runChat(
         } catch (error) {
           current.field = field;
           current.caret = undefined;
-          // A host model that failed for the other runtime is only on screen with that runtime selected.
-          if (runtime && current.agents) current.agents = { ...current.agents, orchestratorRuntime: runtime };
+          // A host model can fail for a runtime that is not on screen; name it rather than switching the
+          // member's Host agent, which a later save would persist.
+          if (runtime && runtime !== modelRuntime() && error instanceof Error)
+            throw new Error(`${runtimeNames[runtime]} Host model: ${error.message}`);
           throw error;
         }
       };
@@ -469,8 +471,19 @@ export async function runChat(
       for (const runtime of hostModels)
         await check(orchestratorModelField, () => checkOrchestratorModel(chosen!.orchestratorModels[runtime]), runtime);
       // The member's Models limit covers the orchestrator they host, as it does their workers.
+      // Checked only when the limit or the host choice changes, so an unrelated setting can still be saved;
+      // the runner enforces the limit on every turn.
       const host = modelRuntime();
-      if (host && settings.allowedModels && !settings.allowedModels.includes(chosen!.orchestratorModels[host].trim()))
+      const hostChanged =
+        settings.allowedModels?.join() !== value.allowedModels?.join() ||
+        (host !== undefined && hostModels.includes(host)) ||
+        chosen?.orchestratorRuntime !== saved?.orchestratorRuntime;
+      if (
+        host &&
+        settings.allowedModels &&
+        hostChanged &&
+        !settings.allowedModels.includes(chosen!.orchestratorModels[host].trim())
+      )
         await check(orchestratorModelField, () => {
           throw new Error('Host model must be one of your allowed Models');
         });

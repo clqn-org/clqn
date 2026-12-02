@@ -643,6 +643,10 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       identity && readOrchestratorModel(options.server, options.clanId, identity.id, connection.runtime),
     ]);
     signal.throwIfAborted();
+    // The member's Models limit covers the orchestrator they host, as it does their workers.
+    const allowed = latest?.settings.allowedModels;
+    if (allowed && !allowed.includes(model ?? ''))
+      throw new Error(`Set a Host model from your allowed Models to host with ${runtimeNames[connection.runtime]}`);
     const claude = connection.runtime === 'claude';
     // Claude Code takes images inline in a JSON user message; Codex takes image files.
     const files = images.length && !claude ? await mkdtemp(join(tmpdir(), 'clqn-images-')) : undefined;
