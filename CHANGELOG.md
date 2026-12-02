@@ -2,8 +2,13 @@
 
 [GitHub Releases](https://github.com/clqn-org/clqn/releases) holds the full release notes and installation archives. The entries below summarize published releases.
 
-## [0.5.0](https://github.com/clqn-org/clqn/releases/tag/v0.5.0) · 2026-11-30
+## [0.5.0](https://github.com/clqn-org/clqn/releases/tag/v0.5.0) · 2026-12-01
 
+- Attach images and PDFs to chat messages by dragging a file onto the terminal, pasting its path, or pressing Ctrl+V for a clipboard image. The orchestrator sees attached images, and workers get every file from their task.
+- Choose Claude Code or Codex to host the orchestrator, and pick its model with ←/→ on Claude Code. The Host model must be one of your allowed Models when you set that limit.
+- Edit typed settings in place with a caret, and see the invalid row selected when a save fails.
+- Stop running workers when they reach your token limit, and keep queued work from starting until the limit is raised.
+- Show rarer Chinese, Japanese, and Korean characters at their full width.
 - Connect worker models from DeepSeek, Kimi Code, Grok, Mistral, Alibaba Model Studio, OpenRouter, or another compatible Responses endpoint. Gemini is available through OpenRouter.
 - Choose worker models in chat settings. Workers use their existing approval, worktree, and pull request workflow.
 - Cancel a queued assignment to release its reserved capacity, or restore its model so it can start. Active work can finish when a provider model is removed.
