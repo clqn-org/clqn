@@ -18,6 +18,7 @@ import {
   sharingWorkspace,
   turnSharingOff,
   turnSharingOn,
+  workspace,
 } from '../src/collisions.js';
 import { exists, git, sharedRepository } from './shared-repository.js';
 
@@ -537,20 +538,11 @@ test('the commands share, compare, take over, and stop from a terminal without s
     execute(process.execPath, [...sourceNodeArgs, cli, ...args], { cwd: bob, encoding: 'utf8' });
 
   await assert.rejects(run('check'), /clqn share on/);
-  // Nobody can turn it on without the terms having been printed, and a code for other terms does not count.
-  await assert.rejects(run('share', 'on', '--no-hooks'), (error: Error & { stderr: string }) => {
-    assert.match(error.stderr, /Sharing is still off[\s\S]*uploaded to a hidden ref[\s\S]*--agree [0-9a-f]{8}/);
-    return true;
-  });
-  const terms = async (...args: string[]) => JSON.parse((await run('--json', 'share', 'terms', ...args)).stdout);
-  const renamed = await terms('--no-hooks', '--name', 'someone');
-  await assert.rejects(run('share', 'on', '--no-hooks', '--agree', renamed.code), /Sharing is still off/);
+  // Nobody is there to say yes.
+  await assert.rejects(run('share', 'on', '--no-hooks'), /needs a yes from the person whose work it is/);
+  await assert.rejects(run('share', 'on', '--no-hooks', '--agree', '00000000'), /unknown option/);
   assert.equal(await sharingWorkspace(bob), undefined);
-  const { code } = await terms('--no-hooks');
-  await assert.rejects(run('share', 'on', '--no-hooks', '--agree', '00000000'), /Sharing is still off/);
-  await assert.rejects(run('share', 'on', '--no-hooks', '--agree', code), /still off/, 'newer terms replace a code');
-  const latest = await terms('--no-hooks');
-  assert.match((await run('share', 'on', '--no-hooks', '--agree', latest.code)).stdout, /Sharing as bob-jones/);
+  await turnSharingOn(await workspace(bob), 'bob-jones', undefined);
   await writeFile(join(bob, 'shared.txt'), 'one\nBOB\nthree\n');
   const { stdout } = await run('check');
   assert.match(stdout, /You \(bob-jones\): 1 file changed/);
@@ -575,5 +567,4 @@ test('the commands share, compare, take over, and stop from a terminal without s
   await run('share', 'off');
   assert.doesNotMatch(await f.shared(), /bob/);
   assert.match(await f.shared(), /alice/);
-  await assert.rejects(run('share', 'on', '--no-hooks', '--agree', latest.code), /still off/, 'a code works once');
 });

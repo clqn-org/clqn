@@ -13,6 +13,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { personReplied } from './agreement.js';
 import {
   canShare,
   checkCollisions,
@@ -52,7 +53,7 @@ export function hookGroups(runtime: Runtime, handler: Handler) {
     SessionStart: [{ hooks: [quick] }],
     UserPromptSubmit: [{ hooks: [background] }],
     PreToolUse: [{ matcher: edits, hooks: [quick] }],
-    PostToolUse: [{ matcher: `${edits}|NotebookEdit`, hooks: [background] }],
+    PostToolUse: [{ matcher: `${edits}|NotebookEdit|AskUserQuestion`, hooks: [background] }],
   };
 }
 
@@ -294,6 +295,10 @@ async function answer(
     if (!permissionDecisionReason) return undefined;
     return { answer: { hookSpecificOutput: { hookEventName, permissionDecision: 'deny', permissionDecisionReason } } };
   }
+  // Turning sharing on for someone takes a reply from them, typed or picked.
+  const picked = event.tool_name === 'AskUserQuestion';
+  if (picked || hookEventName === 'UserPromptSubmit') await personReplied(cwd);
+  if (picked) return undefined;
   const warning = await newCollisions(event, cwd);
   if (!warning) return undefined;
   if (runtime === 'claude') return { wake: warning };

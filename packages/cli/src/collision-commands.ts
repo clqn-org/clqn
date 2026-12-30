@@ -1,9 +1,9 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
 import { agentHook } from './agent-hooks.js';
+import { checkAgreement, newAgreement } from './agreement.js';
 import {
   type Check,
   checkCollisions,
@@ -69,47 +69,37 @@ interface ShareOptions {
   path: string;
 }
 
-const agreementLifetime = 60 * 60 * 1000;
-const agreementPath = (work: Workspace) => join(work.commonDir, 'clqn-agreement.json');
-const digest = (terms: string) => createHash('sha256').update(terms).digest('hex');
-
-// Someone acting for a person, such as a coding agent, agrees with a code that exists only once these terms were
-// printed for this clone. It works once, for an hour, and for nothing else.
-async function printableAgreement(offer: Offer): Promise<string> {
-  const code = randomBytes(4).toString('hex');
-  const agreement = JSON.stringify({ code, terms: digest(offer.terms), at: Date.now() });
-  await writeFile(agreementPath(offer.work), agreement, { mode: 0o600 });
-  return code;
-}
-
-async function agreed(offer: Offer, code: string): Promise<boolean> {
-  const path = agreementPath(offer.work);
-  const saved = await readFile(path, 'utf8').then(
-    (text) => JSON.parse(text) as { code: string; terms: string; at: number },
-    () => undefined,
+// Whether the person whose work this is has said yes to these terms.
+async function confirmed({ work, build, terms }: Offer, code: string | undefined, plugin: boolean): Promise<boolean> {
+  if (plugin) {
+    const answer = code ? await checkAgreement(work.commonDir, terms, code) : 'invalid';
+    if (answer === 'agreed') return true;
+    if (answer === 'no reply')
+      throw new Error(
+        `Nothing was turned on, because the person has not replied since these terms were printed. Show them every line, ask whether to turn it on, and wait for their reply. After a yes, run the same command again:\n${terms}\nIf they did reply, clqn's hooks are not running. In Codex they have to be trusted under /hooks first.`,
+      );
+    throw new Error(
+      `Nothing was turned on. Show these terms to the person whose work this is, and ask them first:\n${terms}\nOnly after they say yes, run the same command with --agree ${await newAgreement(work.commonDir, terms)}`,
+    );
+  }
+  if (!process.stdin.isTTY || !process.stdout.isTTY)
+    throw new Error(
+      'Turning sharing on needs a yes from the person whose work it is. Ask them to run clqn share on in a terminal, or to turn on Collisions in the chat settings',
+    );
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await terminal.question(
+    `Share your unfinished work?\n${terms}\n${build ? 'Use --no-build to skip building.\n' : ''}Continue? [y/N] `,
   );
-  if (!saved || saved.code !== code) return false;
-  await rm(path, { force: true });
-  return saved.terms === digest(offer.terms) && Date.now() - saved.at < agreementLifetime;
+  terminal.close();
+  return /^y(es)?$/i.test(answer.trim());
 }
 
 async function turnOn(options: ShareOptions, plugin: boolean, output: Output) {
   const offer = await makeOffer(options.path, { ...options, plugin });
-  const { name, build, terms } = offer;
-  if (!options.agree || !(await agreed(offer, options.agree))) {
-    if (!process.stdin.isTTY || !process.stdout.isTTY)
-      throw new Error(
-        `Sharing is still off. Show these terms to the person whose work this is, and ask them first:\n${terms}\nOnly after they say yes, run the same command with --agree ${await printableAgreement(offer)}`,
-      );
-    const terminal = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = await terminal.question(
-      `Share your unfinished work?\n${terms}\n${build ? 'Use --no-build to skip building.\n' : ''}Continue? [y/N] `,
-    );
-    terminal.close();
-    if (!/^y(es)?$/i.test(answer.trim())) {
-      output({ sharing: false }, 'Sharing stays off.');
-      return;
-    }
+  const { name, build } = offer;
+  if (!(await confirmed(offer, options.agree, plugin))) {
+    output({ sharing: false }, 'Sharing stays off.');
+    return;
   }
   const { work, notes, proof } = await acceptOffer(offer);
   const check = await checkCollisions(work);
@@ -232,18 +222,23 @@ export function addCollisionCommands(program: Command, output: Output, plugin = 
       ? command
       : command.option('--no-hooks', 'do not add warnings to Claude Code and Codex in this clone');
   };
-  choices(share.command('terms'))
-    .description('Show what turning sharing on would upload and run, without changing anything')
-    .action(async (options: ShareOptions) => {
-      const offer = await makeOffer(options.path, { ...options, plugin });
-      const { name, build, terms } = offer;
-      const code = await printableAgreement(offer);
-      output({ name, build: build || null, terms, code }, `${terms}\nTo agree: clqn share on --agree ${code}`);
-    });
-  choices(share.command('on'))
+  const on = choices(share.command('on'))
     .description('Upload changes to tracked files to a hidden ref on origin, and warn agents about collisions')
-    .option('--agree <code>', 'the code that clqn share terms prints, instead of answering a question')
     .action((options: ShareOptions) => turnOn(options, plugin, output));
+  // An agent cannot answer a question on the terminal for someone, so it shows the terms and brings back their answer.
+  if (plugin) {
+    on.option('--agree <code>', 'the code printed with the terms the person said yes to');
+    choices(share.command('terms'))
+      .description('Show what turning sharing on would upload and run, without changing anything')
+      .action(async (options: ShareOptions) => {
+        const { work, name, build, terms } = await makeOffer(options.path, { ...options, plugin });
+        const code = await newAgreement(work.commonDir, terms);
+        output(
+          { name, build: build || null, terms, code },
+          `${terms}\nOnly after they say yes: share on --agree ${code}`,
+        );
+      });
+  }
   share
     .command('off')
     .description('Stop sharing, remove your work from origin, and remove the agent warnings')

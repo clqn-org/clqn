@@ -11,7 +11,7 @@ Run this from the repository's folder:
 node "${CLAUDE_PLUGIN_ROOT}/scripts/clqn.mjs" take <teammate>
 ```
 
-If that path was not filled in, use `scripts/clqn.mjs` two folders above this file.
+If that path was not filled in, use `scripts/clqn.mjs` two folders above this file. clqn writes inside `.git` and connects to `origin`. If a sandbox blocks that, ask to run the same command outside it.
 
 - If the person did not say whose work, run `check` with the same program and ask.
 - If the teammate has several pieces of work, the command lists them. Ask which one.

@@ -13,11 +13,11 @@ This works in any Git clone with an `origin` remote. It needs Git 2.38 or newer.
 
 It is off until you turn it on in a clone, and every teammate who wants to take part does so in their own. There are three ways, and they share the same settings:
 
-- **Plugin for Claude Code or Codex.** [Install it](../README.md#use-the-plugin), then ask your agent to set up clqn. It works on its own.
+- **Plugin for Claude Code or Codex.** [Install it](../README.md#use-the-plugin), then ask your agent to set up clqn. It works on its own. In Codex, trust its hooks first, because they notice your reply.
 - **clqn chat.** The first time you open chat in a clone, clqn offers it once. You can change your answer any time with **Collisions** in settings (**Ctrl+S**).
 - **Terminal.** Run `clqn share on`. This also adds warnings to Claude Code and Codex in this clone.
 
-Each one first shows what would be shared and asks. For an agent acting for you, turning it on takes a code that clqn prints only together with those terms. The code works once, within an hour, and only while nothing in the terms has changed. The agent is told to wait for your yes, but clqn can't see whether it did. clqn then finds a build check, such as `npm run typecheck`, and tries it on a clean copy of the project.
+Each one first shows what would be shared and asks. An agent can't agree for you: it needs a code that clqn prints with those terms, and the code works only after you have replied since. It works once, within an hour, and only while nothing in the terms has changed. clqn sees that you replied, not what you said, so the agent is told to go on only after a clear yes. clqn then finds a build check, such as `npm run typecheck`, and tries it on a clean copy of the project.
 
 Codex runs new hooks only after you trust them: open `/hooks` in the CLI, or **Settings > Hooks** in the ChatGPT desktop app. In Claude Code, start a new session. Hooks run on your computer, so cloud sessions are not covered.
 

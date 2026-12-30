@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { pluginFiles } from '../../../scripts/package-plugin.js';
-import { checkCollisions, type Workspace } from '../src/collisions.js';
+import { checkCollisions, sharingWorkspace, type Workspace } from '../src/collisions.js';
 import { patchEdits, stopEdit } from '../src/pre-edit.js';
 import { exists, git, sharedRepository } from './shared-repository.js';
 
@@ -206,8 +206,26 @@ test('the plugin works on its own: introduces itself once, asks before sharing, 
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, /Show these terms to the person whose work this is/);
   assert.doesNotMatch(refused.stderr, /get hooks in this clone/, 'the plugin brings its own hooks');
-  const { code } = JSON.parse((await plugin(kim, ['--json', 'share', 'terms'])).stdout);
-  assert.match((await plugin(kim, ['share', 'on', '--agree', code])).stdout, /Sharing as kim/);
+  const terms = async (...args: string[]) =>
+    JSON.parse((await plugin(kim, ['--json', 'share', 'terms', ...args])).stdout).code as string;
+  const agree = (code: string, ...args: string[]) => plugin(kim, ['share', 'on', '--agree', code, ...args]);
+  const reply = { hook_event_name: 'UserPromptSubmit', prompt: 'yes' };
+  // An agent cannot answer for the person, whatever it was told before the terms were printed.
+  await hook('claude', { ...reply, prompt: 'just turn it on' });
+  const code = await terms();
+  assert.match((await agree(code)).stderr, /has not replied since these terms were printed[\s\S]*hidden ref/);
+  assert.deepEqual(await hook('claude', reply), { code: 0, stdout: '', stderr: '' });
+  const latest = await terms();
+  assert.notEqual(latest, code);
+  assert.match((await agree(code)).stderr, /Nothing was turned on/, 'newer terms replace a code');
+  const renamed = await terms('--name', 'someone');
+  await hook('claude', { hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion' });
+  assert.match((await agree(renamed)).stderr, /Nothing was turned on/, 'a yes to other terms does not count');
+  assert.equal(await sharingWorkspace(kim), undefined);
+  const final = await terms();
+  await hook('codex', reply);
+  assert.match((await agree(final)).stdout, /Sharing as kim/);
+  assert.match((await agree(final)).stderr, /Nothing was turned on/, 'a code works once');
   assert.equal(await exists(join(kim, '.claude')), false);
   assert.equal(await exists(join(kim, '.codex')), false);
 
