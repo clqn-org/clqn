@@ -41,6 +41,7 @@ import {
   saveOrchestratorRuntime,
   saveWorkerModels,
 } from './agent-session.js';
+import { type CollisionWatch, watchCollisions } from './collision-watch.js';
 import { configDirectory, writePrivateJson } from './config.js';
 import {
   commitWork,
@@ -85,6 +86,8 @@ interface WorkerJob {
   withdrawn?: boolean;
   tokens: number;
   limit: AbortController;
+  // Compares this worker's unfinished work with everyone else's, in clones that share theirs.
+  collisions?: CollisionWatch;
 }
 interface HostLease {
   id: string;
@@ -510,6 +513,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       updates?: WorkerUpdates | undefined;
       overLimit?: ((tokens: number) => boolean) | undefined;
       limit?: AbortSignal | undefined;
+      collisions?: CollisionWatch | undefined;
       // Awaited right before the agent starts. False cancels the launch.
       ready?: (() => Promise<boolean>) | undefined;
       attachments?: string | undefined;
@@ -527,6 +531,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
       updates,
       overLimit,
       limit,
+      collisions,
       ready,
       attachments,
       images,
@@ -576,6 +581,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           provider,
           overLimit,
           limit,
+          collisions,
         });
         log.write(`\n--- exit ${result.ok ? 'completed' : (result.output.error ?? 'session failed')}\n`);
         return result;
@@ -942,6 +948,8 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
           if (retryingModelClaim && problem?.startsWith(`${run.title} · `)) problem = undefined;
           const files = await downloadAttachments(api, clanId, run);
           if (stopped || job.stopped) return;
+          // Everything in a task worktree is published in its pull request, so new files are compared too.
+          if (source) job.collisions = watchCollisions({ cwd, label: run.title, includeNew: true });
           // Releasing would drop the assignment, so a claimed run waits for budget instead, through its launch.
           const { ok, output } = await launch(
             `worker-${run.taskId}`,
@@ -959,6 +967,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
                 return overTokenLimit();
               },
               limit: job.limit.signal,
+              collisions: job.collisions,
               ready: () => readyToStart(api, connection.profile.agentId, run, job),
               job,
             },
@@ -1022,6 +1031,7 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
               () => false,
             );
         } finally {
+          job.collisions?.stop();
           // Work with a commit stays claimed through PR review. Releasing it would discard its assignment.
           // A stopped or failed run keeps its worktree, so a follow-up can continue it.
           // A release names this approval on current servers, so it cannot release a claim that replaced it.
@@ -1300,6 +1310,11 @@ export function startAgentRunner(options: AgentRunnerOptions): AgentRunner {
         [
           ...orchestration.status(),
           count ? `${count} agent${count === 1 ? '' : 's'} running` : '',
+          ...[...workers].map(([taskId, { collisions }]) => {
+            const collision = collisions?.status();
+            const title = latest?.runs.find((run) => run.taskId === taskId)?.title ?? 'Agent';
+            return collision ? `${title}: ${collision}` : '';
+          }),
           leaseProblem ?? backupNotice(),
           ...(connections?.workerProblems ?? []),
           problem ?? '',

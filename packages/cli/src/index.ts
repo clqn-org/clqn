@@ -22,6 +22,8 @@ import {
   saveAgentProfile,
 } from './agent-session.js';
 import { runChat } from './chat.js';
+import { addCollisionCommands } from './collision-commands.js';
+import { watchCollisions } from './collision-watch.js';
 import { hostedServer, preferredServer, readConfig, writeConfig } from './config.js';
 import { localRepository } from './git.js';
 import { removeGithubWebhook } from './github-hooks.js';
@@ -448,6 +450,8 @@ program
     });
   });
 
+addCollisionCommands(program, output);
+
 // The one interactive command: sign in if needed, pick or set up a clan, then open the chat.
 // Everything before joining a session, including its settings, runs on the full-screen landing page.
 async function openChat() {
@@ -550,6 +554,8 @@ async function openChat() {
           repositoryStatus = 'Main sync unavailable · retrying';
         },
       });
+    // Only does anything in a clone that ran clqn share on.
+    const collisions = watchCollisions({ cwd: project });
     const agents = startAgentRunner({
       api,
       server: apiUrl(),
@@ -559,12 +565,14 @@ async function openChat() {
     let result: Awaited<ReturnType<typeof runChat>>;
     try {
       result = await runChat(api, clanId, agents, {
-        repositoryStatus: () => repository.notice ?? repositoryStatus,
+        repositoryStatus: () =>
+          [collisions.status(), repository.notice ?? repositoryStatus].filter(Boolean).join(' · ') || undefined,
         page: (view) => landingFrame({ ...view, links: process.env.TERM !== 'dumb', ...details, log: [] }),
         deleteClan: () => deleteClan(api, apiUrl(), clanId),
       });
     } finally {
       syncController.abort();
+      collisions.stop();
       await Promise.all([agents.stop(), sync]);
     }
     if (result === 'sign-out') console.log(await signOut(apiUrl()));

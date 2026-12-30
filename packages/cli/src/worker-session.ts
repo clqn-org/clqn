@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import type { Writable } from 'node:stream';
 import { ApiError, type ChatFollowups, type WorkerCommands } from '@clqn/shared';
 import { agentOutput, codexSandbox, type Runtime } from './agent-session.js';
+import type { CollisionWatch } from './collision-watch.js';
 import type { WorkerSource } from './worker-models.js';
 import { workerProviderId } from './worker-providers.js';
 
@@ -28,6 +29,8 @@ interface WorkerSessionOptions {
   overLimit?: ((tokens: number) => boolean) | undefined;
   // Aborted when other usage puts the member over their token limit.
   limit?: AbortSignal | undefined;
+  // Warns the worker when its unfinished work collides with someone else's.
+  collisions?: Pick<CollisionWatch, 'next' | 'sent'> | undefined;
 }
 
 const pollInterval = 1000;
@@ -298,6 +301,7 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
   let polling = false;
   let after = 0;
   let idleRevision = 0;
+  let reviewedRevision = -1;
   let error: string | undefined;
   let ending = false;
   let finished = false;
@@ -323,6 +327,7 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
     clearTimeout(timer);
     polling = true;
     const revision = idleRevision;
+    let reviewed = false;
     try {
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]);
       const page = await updates(after, signal);
@@ -330,7 +335,23 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
       if (page.messages.length) {
         const { id } = page.messages.at(-1)!;
         if (await session.send(followupPrompt(page.messages), id)) after = page.next;
-      } else if (revision === idleRevision && !session.busy()) {
+        return;
+      }
+      if (options.collisions) {
+        // Before ending, compare the finished work once more. Updates are read again after that.
+        reviewed = revision === idleRevision && !session.busy() && reviewedRevision !== revision;
+        const warning = await options.collisions.next(reviewed);
+        if (finished || error) return;
+        if (warning) {
+          if (await session.send(warning, randomUUID())) options.collisions.sent();
+          return;
+        }
+        if (reviewed) {
+          reviewedRevision = revision;
+          return;
+        }
+      }
+      if (revision === idleRevision && !session.busy()) {
         // Recheck after the runtime goes idle. An earlier in-flight read could miss a follow-up.
         ending = true;
         child.stdin?.end();
@@ -343,7 +364,10 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
     } finally {
       polling = false;
       if (!ending && !finished && !error)
-        timer = setTimeout(() => void check(), revision === idleRevision ? (options.pollInterval ?? pollInterval) : 0);
+        timer = setTimeout(
+          () => void check(),
+          revision === idleRevision && !reviewed ? (options.pollInterval ?? pollInterval) : 0,
+        );
     }
   }
 
