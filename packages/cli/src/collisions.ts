@@ -440,10 +440,20 @@ async function share(work: Workspace, tree: string, parents: string[], label?: s
   const now = await settings(work.root, signal);
   if (now.get('clqn.name') !== work.name || now.get('clqn.clone') !== work.clone) return;
   const ref = ownRef(work);
-  const current = (await entries(work, signal)).find((entry) => entry.ref === ref);
+  const known = await entries(work, signal);
+  const current = known.find((entry) => entry.ref === ref);
   const probe = await commitTree(work, tree, parents, 'local', '@0 +0000', signal);
   const base = `refs/remotes/origin/${work.base}`;
-  if (await landed(work, base, await treeOf(work, base, signal), probe, signal)) {
+  const baseTree = await treeOf(work, base, signal);
+  // Finished workers and removed worktrees never check again, so the rest of this clone withdraws their snapshots.
+  for (const entry of known) {
+    if (entry.ref === ref || !entry.ref.includes(`/${work.clone}-`)) continue;
+    const old = Date.now() - entry.updatedAt > staleAfter;
+    if (!old && !(await landed(work, base, baseTree, entry.commit, signal).catch(() => true))) continue;
+    await push(work, [`:${entry.ref}`], signal);
+    await git(work.root, ['update-ref', '-d', entry.ref], signal);
+  }
+  if (await landed(work, base, baseTree, probe, signal)) {
     if (current) {
       await push(work, [`:${ref}`], signal);
       await git(work.root, ['update-ref', '-d', ref], signal);

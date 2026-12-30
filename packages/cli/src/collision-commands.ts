@@ -87,12 +87,14 @@ async function turnOn(
   const typed = options.name ?? current.name;
   const name = mateName(typed ?? (await git(current.root, ['config', 'user.name']).catch(() => '')) ?? '');
   if (!name) throw new Error('Choose the name teammates will see: clqn share on --name <name>');
+  const build =
+    options.build === false ? undefined : (options.build ?? current.build ?? (await detectBuild(current.root)));
   if (!options.yes) {
     if (!process.stdin.isTTY || !process.stdout.isTTY)
       throw new Error('Sharing uploads your unfinished changes to origin. Add --yes to confirm');
     const terminal = createInterface({ input: process.stdin, output: process.stdout });
     const answer = await terminal.question(
-      `Share your unfinished work as "${name}"?\nChanges to tracked files are uploaded to a hidden ref on origin; ${await audience(current)}.\nNew files stay on this machine until you git add them. [y/N] `,
+      `Share your unfinished work as "${name}"?\nChanges to tracked files are uploaded to a hidden ref on origin; ${await audience(current)}.\nNew files stay on this machine until you git add them.\n${build ? `To find work that breaks together, "${build}" runs on your teammates' unfinished code on this machine. Use --no-build to skip that.\n` : ''}Continue? [y/N] `,
     );
     terminal.close();
     if (!/^y(es)?$/i.test(answer.trim())) {
@@ -100,8 +102,6 @@ async function turnOn(
       return;
     }
   }
-  const build =
-    options.build === false ? undefined : (options.build ?? current.build ?? (await detectBuild(current.root)));
   const work = await turnSharingOn(current, name, build);
   const notes = options.hooks ? await setAgentHooks(work, await installedRuntimes(), true) : [];
   const check = await checkCollisions(work);

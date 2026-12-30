@@ -216,6 +216,27 @@ test('a second worktree of the same clone is compared too', async (t) => {
   assert.equal(collisionSummary(check.collisions), 'Collides with alice (Add rate limits) in shared.txt');
 });
 
+test('the snapshot of a finished worktree is withdrawn by another one once its work lands', async (t) => {
+  const f = await sharedRepository(t);
+  const alice = await f.person('alice');
+  const bob = await f.person('bob');
+  await f.write(bob.root, { 'shared.txt': 'one\ntwo\nBOB\n' });
+  await checkCollisions(bob);
+  const task = join(f.root, 'task');
+  await git(alice.root, 'worktree', 'add', '-b', 'task', task);
+  await f.write(task, { 'shared.txt': 'TASK\ntwo\nthree\n' });
+  await checkCollisions((await sharingWorkspace(task))!, { includeNew: true });
+  await git(alice.root, 'worktree', 'remove', '--force', task);
+  await checkCollisions(alice);
+  assert.match(await f.shared(), /alice/, 'its pull request can still be open');
+  await f.write(f.seed, { 'shared.txt': 'TASK\ntwo\nthree\n' });
+  await git(f.seed, 'commit', '-am', 'task');
+  await git(f.seed, 'push', 'origin', 'HEAD:main');
+  await checkCollisions(alice);
+  await checkCollisions(alice);
+  assert.match(await f.shared(), /^refs\/clqn\/wip\/bob\/[^\n]+$/, 'only finished work of this clone is withdrawn');
+});
+
 test('an unfinished merge pauses the comparison instead of sharing conflict markers', async (t) => {
   const f = await sharedRepository(t);
   const alice = await f.person('alice');

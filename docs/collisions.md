@@ -17,7 +17,7 @@ Sharing is off until you turn it on in a clone. Every teammate who wants to take
 clqn share on
 ```
 
-clqn asks first, because this uploads your unfinished changes. It then:
+clqn asks first, because this uploads your unfinished changes and builds teammates' code on your machine. It then:
 
 - picks the name teammates see (your Git user name, or `--name <name>`)
 - finds a build check, such as `npm run typecheck`, and tries it on a clean copy of the project
@@ -73,7 +73,7 @@ clqn never commits, stashes, or changes files in your checkout. It writes a snap
 
 Names are not verified. Anyone who can push to the repository can share work under any name.
 
-Snapshots untouched for three days are ignored. Yours is removed once the work reaches the default branch.
+Snapshots untouched for three days are ignored. Yours are removed by the next check in your clone after the work reaches the default branch.
 
 ## Build checks run teammates' code
 
