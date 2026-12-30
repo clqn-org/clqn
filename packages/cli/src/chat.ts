@@ -19,12 +19,14 @@ import {
 import type { AgentChoices } from './agent-runner.js';
 import { checkOrchestratorModel, orchestratorRuntime, type Runtime, runtimeNames, runtimes } from './agent-session.js';
 import { clipboardImage, droppedPaths, filesExist, readAttachment } from './attachments.js';
+import type { ChatCollisions } from './chat-collisions.js';
 import {
   backupHostingField,
   characters,
   chatFrame,
   claudeModelAliases,
   clip,
+  collisionsField,
   deleteClanField,
   type Frame,
   hostAgentField,
@@ -128,6 +130,8 @@ export async function runChat(
     repositoryStatus?: () => string | undefined;
     // Draws the settings shown before joining a session on the landing page; Esc there returns 'back'.
     page?: (view: { columns: number; rows: number; color: boolean; content: LandingView['content'] }) => LandingFrame;
+    // What this clone knows about everyone's unfinished work.
+    collisions?: Omit<ChatCollisions, 'stop'>;
     // Deletes this clan; returns the repositories whose webhooks could not be removed.
     deleteClan?: () => Promise<{ webhooksLeft: string[] }>;
   },
@@ -249,6 +253,7 @@ export async function runChat(
       stopping = undefined;
     const background = [
       agents?.status(),
+      options?.collisions?.status(),
       orchestration && !host && state?.queued ? 'Orchestrator offline · messages saved' : undefined,
       options?.repositoryStatus?.(),
     ]
@@ -257,6 +262,7 @@ export async function runChat(
     const settings = setup && {
       ...setup,
       backupHosting: backupHosting(),
+      collisions: options?.collisions?.enabled(),
       orchestratorRuntime: modelRuntime(),
       action: busy
         ? 'Connecting…'
@@ -287,6 +293,7 @@ export async function runChat(
       approval,
       approvalFocused,
       hasPullRequests: pullRequests.length > 0,
+      unfinished: options?.collisions?.unfinished(),
       reply,
       stoppable,
       stopping: stopping?.taskId,
@@ -337,6 +344,8 @@ export async function runChat(
         requests: pullRequests,
         selected: reviews.selected,
         status: merger.status(reviews.selected),
+        collisions: options?.collisions?.requestCollisions(reviews.selected?.split(':')[1] ?? ''),
+        comparing: options?.collisions?.comparing(),
         notice,
       });
     // Draw in one write to keep polling from moving the input cursor or scrolling the shell.
@@ -369,6 +378,17 @@ export async function runChat(
     if (setup?.field === backupHostingField && backupHosting() === undefined) setup.field = 6;
     agents?.update(next);
     merger.update(chatPullRequests(next));
+    compareRequests();
+  }
+
+  // Only while the pull request screen is open, because comparing fetches from origin.
+  function compareRequests() {
+    if (!reviews) return;
+    options?.collisions?.compare(
+      chatPullRequests(state)
+        .filter(({ repository }) => repository.state === 'open')
+        .map(({ title, repository }) => ({ title, number: repository.prNumber, headSha: repository.headSha })),
+    );
   }
 
   async function loadMetrics() {
@@ -646,6 +666,23 @@ export async function runChat(
     }
   }
 
+  async function toggleCollisions() {
+    const collisions = options?.collisions;
+    const on = collisions?.enabled();
+    if (busy || !collisions || on === undefined || columns() < 28 || rows() < 12) return;
+    busy = true;
+    notice = on ? 'Turning collisions off…' : 'Turning collisions on…';
+    draw();
+    try {
+      notice = await collisions.set(!on);
+    } catch (error) {
+      notice = help(error);
+    } finally {
+      busy = false;
+      draw();
+    }
+  }
+
   async function attach(read: () => Promise<ChatAttachmentInput | undefined>) {
     try {
       const file = await read();
@@ -741,6 +778,7 @@ export async function runChat(
       setup.plannerText !== undefined,
       runtime !== undefined,
       setup.agents?.workerModels !== undefined,
+      options?.collisions?.enabled() !== undefined,
     );
     const value = settingText(setup, setup.field, runtime);
     const chars = characters(value ?? '');
@@ -798,6 +836,7 @@ export async function runChat(
       if (setup.inviteText !== undefined && setup.field === 6) void invite();
       else if (setup.field === deleteClanField) void removeClan();
       else if (setup.field === backupHostingField) void toggleBackupHosting();
+      else if (setup.field === collisionsField) void toggleCollisions();
       else if (setup.field === settingsRows(setup) - 2) void save();
       else if (setup.field === settingsRows(setup) - 1) {
         result = 'sign-out';
@@ -826,6 +865,7 @@ export async function runChat(
     } else if (key.name === 'f6') {
       const first = chatPullRequests(state)[0];
       reviews = first ? { selected: pullRequestKey(first) } : {};
+      compareRequests();
       approvalFocused = false;
     } else if (['f3', 'tab'].includes(key.name ?? '') && state?.approvals.length) {
       approvalFocused = !approvalFocused;

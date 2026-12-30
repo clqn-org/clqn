@@ -11,6 +11,8 @@ import {
 export interface CollisionWatch {
   // One line for the chat's status bar.
   status(): string | undefined;
+  // The last finished check. Undefined before it, and while sharing is off.
+  latest(): Check | undefined;
   // Compares the latest files.
   refresh(): Promise<void>;
   // A warning this worker has not had yet.
@@ -82,6 +84,7 @@ export function watchCollisions(options: WatchOptions): CollisionWatch {
 
   return {
     status: () => latest && collisionSummary(latest.collisions),
+    latest: () => latest,
     async refresh() {
       if (signal.aborted || warnings >= warningLimit) return;
       // A check already running may have read the files before the last edit.

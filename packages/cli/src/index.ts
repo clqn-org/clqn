@@ -22,8 +22,8 @@ import {
   saveAgentProfile,
 } from './agent-session.js';
 import { runChat } from './chat.js';
+import { chatCollisions } from './chat-collisions.js';
 import { addCollisionCommands } from './collision-commands.js';
-import { watchCollisions } from './collision-watch.js';
 import { hostedServer, preferredServer, readConfig, writeConfig } from './config.js';
 import { localRepository } from './git.js';
 import { removeGithubWebhook } from './github-hooks.js';
@@ -40,6 +40,7 @@ import {
   signIn,
   signOut,
 } from './setup.js';
+import { offerSharing } from './sharing.js';
 import { runSyncWatch } from './sync-watch.js';
 import { terminalText } from './terminal.js';
 
@@ -515,7 +516,8 @@ async function openChat() {
         }
         const api = await client();
         const repository = await setupChatRepository({ api, server: apiUrl(), clanId, project, choose, print });
-        return { clanId, api, repository };
+        const sharing = await offerSharing({ project, choose, print, fallbackName: details.user?.split('@')[0] });
+        return { clanId, api, repository, sharing };
       } catch (error) {
         if (!(error instanceof GoBack)) throw error;
       }
@@ -528,7 +530,7 @@ async function openChat() {
     } finally {
       landing.close();
     }
-    const { clanId, api, repository } = chosen;
+    const { clanId, api, repository, sharing } = chosen;
     const syncController = new AbortController();
     let repositoryStatus = repository.sync ? 'Checking main…' : undefined;
     const sync =
@@ -554,19 +556,19 @@ async function openChat() {
           repositoryStatus = 'Main sync unavailable · retrying';
         },
       });
-    // Only does anything in a clone that ran clqn share on.
-    const collisions = watchCollisions({ cwd: project });
+    const collisions = chatCollisions({ project, enabled: sharing, fallbackName: details.user?.split('@')[0] });
     const agents = startAgentRunner({
       api,
       server: apiUrl(),
       clanId,
       project,
+      unfinished: collisions.unfinished,
     });
     let result: Awaited<ReturnType<typeof runChat>>;
     try {
       result = await runChat(api, clanId, agents, {
-        repositoryStatus: () =>
-          [collisions.status(), repository.notice ?? repositoryStatus].filter(Boolean).join(' · ') || undefined,
+        repositoryStatus: () => repository.notice ?? repositoryStatus,
+        collisions,
         page: (view) => landingFrame({ ...view, links: process.env.TERM !== 'dumb', ...details, log: [] }),
         deleteClan: () => deleteClan(api, apiUrl(), clanId),
       });

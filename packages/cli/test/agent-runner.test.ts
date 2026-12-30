@@ -890,6 +890,7 @@ process.exit(spawnSync(${JSON.stringify(actualGit)}, [...config, ...args], { std
     spawn: f.spawn,
     runtimes: async () => ['claude'],
     agentClient: () => workerApi,
+    unfinished: () => [{ name: 'cam', label: 'docs', files: ['README.md'], collides: false }],
   });
   t.after(() => runner.stop());
   runner.update(
@@ -930,6 +931,7 @@ process.exit(spawnSync(${JSON.stringify(actualGit)}, [...config, ...args], { std
       `${JSON.stringify({ type: 'result', result: 'Done', user_message_uuids: [uuid], usage: { input_tokens: 1, output_tokens: 1 } })}\n`,
     );
   assert.notEqual(cwd, project);
+  assert.match(inputs()[0].message.content, /changing these files right now[\s\S]*- cam \(docs\): README\.md/);
   await writeFile(join(cwd, 'shared.txt'), 'from the worker\n');
   finish(inputs()[0].uuid);
   await slowly(() => inputs().length === 2);

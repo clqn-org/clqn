@@ -2,9 +2,9 @@ import { realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
-import { agentHook, setAgentHooks } from './agent-hooks.js';
-import { installedRuntimes, type Runtime, runtimes } from './agent-session.js';
-import { buildTree, detectBuild } from './collision-build.js';
+import { agentHook } from './agent-hooks.js';
+import { type Runtime, runtimes } from './agent-session.js';
+import { detectBuild } from './collision-build.js';
 import {
   type Check,
   checkCollisions,
@@ -13,12 +13,10 @@ import {
   mateLabel,
   mateName,
   sharingWorkspace,
-  turnSharingOff,
-  turnSharingOn,
-  type Workspace,
   workspace,
 } from './collisions.js';
-import { command, git, inside, localRepository, redactOutput, unusedPath } from './git.js';
+import { git, inside, unusedPath } from './git.js';
+import { defaultName, disableSharing, enableSharing, sharingTerms } from './sharing.js';
 import { plain } from './text.js';
 
 type Output = (value: unknown, human: string) => void;
@@ -63,29 +61,12 @@ export function describeCheck(check: Check): string {
   return lines.join('\n');
 }
 
-async function audience(work: Workspace): Promise<string> {
-  const url = redactOutput(await git(work.root, ['remote', 'get-url', 'origin']));
-  const slug = await localRepository(work.root).then(
-    ({ repository }) => repository,
-    () => undefined,
-  );
-  const visibility =
-    slug &&
-    (await command('gh', ['repo', 'view', `github.com/${slug}`, '--json', 'visibility', '--jq', '.visibility']).catch(
-      () => undefined,
-    ));
-  return visibility === 'PUBLIC'
-    ? `${url} is PUBLIC, so anyone on the internet can read them`
-    : `everyone who can read ${url} can read them`;
-}
-
 async function turnOn(
   options: { name?: string; build?: string | false; hooks: boolean; yes?: boolean; path: string },
   output: Output,
 ) {
   const current = await workspace(options.path);
-  const typed = options.name ?? current.name;
-  const name = mateName(typed ?? (await git(current.root, ['config', 'user.name']).catch(() => '')) ?? '');
+  const name = options.name === undefined ? await defaultName(current) : mateName(options.name);
   if (!name) throw new Error('Choose the name teammates will see: clqn share on --name <name>');
   const build =
     options.build === false ? undefined : (options.build ?? current.build ?? (await detectBuild(current.root)));
@@ -94,7 +75,7 @@ async function turnOn(
       throw new Error('Sharing uploads your unfinished changes to origin. Add --yes to confirm');
     const terminal = createInterface({ input: process.stdin, output: process.stdout });
     const answer = await terminal.question(
-      `Share your unfinished work as "${name}"?\nChanges to tracked files are uploaded to a hidden ref on origin; ${await audience(current)}.\nNew files stay on this machine until you git add them.\n${build ? `To find work that breaks together, "${build}" runs on your teammates' unfinished code on this machine. Use --no-build to skip that.\n` : ''}Continue? [y/N] `,
+      `Share your unfinished work as "${name}"?\n${await sharingTerms(current, build)}\n${build ? 'Use --no-build to skip building.\n' : ''}Continue? [y/N] `,
     );
     terminal.close();
     if (!/^y(es)?$/i.test(answer.trim())) {
@@ -102,19 +83,17 @@ async function turnOn(
       return;
     }
   }
-  const work = await turnSharingOn(current, name, build);
-  const notes = options.hooks ? await setAgentHooks(work, await installedRuntimes(), true) : [];
+  const { work, notes, proof } = await enableSharing(current, { name, build, hooks: options.hooks });
   const check = await checkCollisions(work);
-  if (build) {
-    // Prove the command works in a clean copy now, instead of silently skipping every comparison later.
-    const base = await git(work.root, ['rev-parse', `refs/remotes/origin/${work.base}^{tree}`]);
-    const built = await buildTree({ root: work.root, commonDir: work.commonDir, command: build }, base);
+  // Prove the command works in a clean copy now, instead of silently skipping every comparison later.
+  const built = await proof;
+  if (!built) notes.push('Build check: off · set one with --build "<command>"');
+  else
     notes.push(
       built.ok
         ? `Build check: ${build} · runs teammates' unfinished code on this machine`
         : `Build check is not working: ${build} fails on a clean copy of ${work.base}. Set another with --build "<command>"\n${indent(built.output)}`,
     );
-  } else notes.push('Build check: off · set one with --build "<command>"');
   output(
     { sharing: true, name, build: build ?? null, notes, check },
     `Sharing as ${name}. Turn it off with clqn share off.\n${notes.join('\n')}\n\n${describeCheck(check)}`,
@@ -196,8 +175,7 @@ export function addCollisionCommands(program: Command, output: Output) {
     .option('--path <directory>', 'checkout to stop sharing', '.')
     .action(async (options: { path: string }) => {
       const work = await workspace(options.path);
-      const notes = await setAgentHooks(work, [], false);
-      await turnSharingOff(work);
+      const notes = await disableSharing(work);
       output(
         { sharing: false, notes },
         ['Stopped sharing and removed your unfinished work from origin.', ...notes].join('\n'),

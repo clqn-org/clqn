@@ -253,6 +253,9 @@ function diagnose(output: string, directory: string): string {
     .split(/\r?\n/)
     .map((line) => plain(line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')).trimEnd())
     .filter((line) => line.trim() && !/^npm (error|ERR!)/i.test(line));
-  const errors = cleaned.filter((line) => /\berror\b|\bcannot\b|\bundefined:/i.test(line));
+  // Node prints the source line that threw above the message itself.
+  const errors = cleaned.filter(
+    (line) => /\berror\b|\bcannot\b|\bundefined:/i.test(line) && !/\bnew \w*Error\(/.test(line),
+  );
   return (errors.length ? errors.slice(0, 6) : cleaned.slice(-6)).map((line) => line.slice(0, 300)).join('\n');
 }
