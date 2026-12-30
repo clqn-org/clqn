@@ -20,6 +20,8 @@ export async function comparePullRequests(
   project: string,
   requests: OpenRequest[],
   signal?: AbortSignal,
+  // Called as each request is finished, in the order given. Builds can make the whole round slow.
+  finished?: (headSha: string, collisions: string[]) => void,
 ): Promise<Map<string, string[]>> {
   const work = await workspace(project, signal);
   await git(
@@ -71,6 +73,7 @@ export async function comparePullRequests(
         lines.push(`Breaks the build with ${other.who}: ${plain(found.output.split('\n')[0] ?? '')}`);
     }
     result.set(head.headSha, lines);
+    finished?.(head.headSha, lines);
   }
   return result;
 }

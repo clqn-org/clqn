@@ -13,7 +13,7 @@ export interface ChatCollisions {
   set(on: boolean): Promise<string>;
   status(): string | undefined;
   unfinished(): Unfinished[];
-  // Starts comparing open pull requests, at most once a minute unless they change.
+  // Starts comparing open pull requests in this order, at most once a minute unless they change.
   compare(requests: OpenRequest[]): void;
   comparing(): boolean;
   // Undefined when a request has not been compared.
@@ -81,12 +81,16 @@ export function chatCollisions(options: {
     status: () => (enabled === false ? undefined : (watch.status() ?? problem)),
     unfinished: () => unfinishedWork(watch.latest()),
     compare(requests) {
-      const key = requests.map(({ headSha }) => headSha).join();
+      const key = requests
+        .map(({ headSha }) => headSha)
+        .sort()
+        .join();
       if (comparing || controller.signal.aborted || !requests.length) return;
       if (last?.requests === key && now() - last.at < compareInterval) return;
       comparing = true;
       last = { requests: key, at: now() };
-      void compareRequests(project, requests, controller.signal).then(
+      const report = (headSha: string, collisions: string[]) => void compared.set(headSha, collisions);
+      void compareRequests(project, requests, controller.signal, report).then(
         (result) => {
           compared = result;
           comparing = false;

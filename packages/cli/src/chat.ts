@@ -387,6 +387,10 @@ export async function runChat(
     options?.collisions?.compare(
       chatPullRequests(state)
         .filter(({ repository }) => repository.state === 'open')
+        // The request on screen comes first.
+        .sort(
+          (a, b) => Number(pullRequestKey(b) === reviews?.selected) - Number(pullRequestKey(a) === reviews?.selected),
+        )
         .map(({ title, repository }) => ({ title, number: repository.prNumber, headSha: repository.headSha })),
     );
   }

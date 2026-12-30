@@ -129,9 +129,10 @@ test('open pull requests are compared once a minute, or sooner when they change'
     project: f.seed,
     watch: idleWatch(),
     now: () => clock,
-    compareRequests: async (_project, requests) => {
+    compareRequests: async (_project, requests, _signal, finished) => {
       compared.push(requests.map(({ headSha }) => headSha));
       if (fail) throw new Error('offline');
+      finished?.(requests[0]!.headSha, ['first answer']);
       return new Map(requests.map(({ headSha }) => [headSha, [`round ${compared.length}`]]));
     },
   });
@@ -140,7 +141,7 @@ test('open pull requests are compared once a minute, or sooner when they change'
   chat.compare([]);
   chat.compare([request('a')]);
   assert.equal(chat.comparing(), true);
-  assert.equal(chat.requestCollisions('a'), undefined);
+  assert.deepEqual(chat.requestCollisions('a'), ['first answer'], 'shown before the round ends');
   await delay(0);
   assert.equal(chat.comparing(), false);
   assert.deepEqual(chat.requestCollisions('a'), ['round 1']);
@@ -148,6 +149,8 @@ test('open pull requests are compared once a minute, or sooner when they change'
   assert.equal(compared.length, 1);
   chat.compare([request('a'), request('b')]);
   await delay(0);
+  chat.compare([request('b'), request('a')]);
+  assert.equal(compared.length, 2, 'choosing another request does not start over');
   clock += 60_000;
   fail = true;
   chat.compare([request('a'), request('b')]);

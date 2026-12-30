@@ -35,7 +35,11 @@ test('pull requests that pass alone but break each other are found before either
   const second = await pullRequest(f, 2, 'Greet Bob', caller);
   const third = await pullRequest(f, 3, 'Shout', { 'greet.mjs': 'export const greet = (name) => "HELLO " + name;\n' });
   const fourth = await pullRequest(f, 4, 'Unrelated', { 'notes.txt': 'notes\n' });
-  const result = await comparePullRequests(leader.root, [first, second, third, fourth]);
+  const order: string[] = [];
+  const result = await comparePullRequests(leader.root, [first, second, third, fourth], undefined, (headSha) =>
+    order.push(headSha),
+  );
+  assert.deepEqual(order, [...result.keys()], 'each is reported as soon as it is known');
   assert.deepEqual(result.get(first.headSha), [
     'Breaks the build with #2 Greet Bob: Error: Bob: greet changed',
     'Conflicts with #3 Shout in greet.mjs',
