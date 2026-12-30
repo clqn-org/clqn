@@ -100,7 +100,7 @@ test('edits that fit beside a teammate’s work are not held up', async (t) => {
   await allowed('Write', { file_path: join(f.root, 'outside.txt'), content: 'elsewhere' });
   await allowed('Bash', { command: 'echo hi' });
   // Claude Code refuses this one, because the text is there more than once.
-  await allowed('Edit', change(f.toolbar, 'e', 'E'));
+  await allowed('Edit', change(f.toolbar, 'h\n', 'h\nshare\n'));
   // An edit is judged by the conflicts it adds, not by ones already there.
   await f.write(f.jonas.root, { 'src/toolbar.txt': 'title\nrefresh\nshare\nsearch\nhelp\nsettings\nquit\n' });
   await allowed('Edit', change(f.toolbar, 'quit\n', 'leave\n'));

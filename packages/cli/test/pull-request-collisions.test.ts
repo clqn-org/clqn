@@ -81,21 +81,24 @@ test('newer work on a pull request’s own branch is compared with the other pul
   const leader = await f.person('leader');
   const first = await pullRequest(f, 1, 'Reword the start', { 'shared.txt': 'FIRST\ntwo\nthree\n' });
   const second = await pullRequest(f, 2, 'Reword the end', { 'shared.txt': 'one\ntwo\nSECOND\n' });
+  const third = await pullRequest(f, 3, 'Another start', { 'shared.txt': 'THIRD\ntwo\nthree\n' });
   const task = join(f.root, 'task');
   await git(leader.root, 'fetch', 'origin');
   await git(leader.root, 'worktree', 'add', '--no-track', '-b', first.branch, task, `origin/${first.branch}`);
   const compare = async () => {
-    const result = await comparePullRequests(leader.root, [first, second]);
-    return [first, second].map(({ headSha }) => result.get(headSha)?.collisions);
+    const result = await comparePullRequests(leader.root, [first, second, third]);
+    return [second, third].map(({ headSha }) => result.get(headSha)?.collisions);
   };
   // Snapshot times have whole seconds, like commits.
   await delay(1100);
   await f.write(task, { 'shared.txt': 'FIRST\ntwo\nthree\n' });
   await checkCollisions((await sharingWorkspace(task))!, { label: 'Reword the start' });
-  assert.deepEqual(await compare(), [[], []], 'the same work as the pull request');
+  const known = 'Conflicts with #1 Reword the start in shared.txt';
+  assert.deepEqual(await compare(), [[], [known]], 'the same work as the pull request is not listed twice');
   await f.write(task, { 'shared.txt': 'FIRST\ntwo\nALSO FIRST\n' });
   await checkCollisions((await sharingWorkspace(task))!, { label: 'Reword the start' });
-  assert.deepEqual(await compare(), [[], ['Conflicts with leader (Reword the start), unfinished in shared.txt']]);
+  const added = 'Conflicts with leader (Reword the start), unfinished in shared.txt';
+  assert.deepEqual(await compare(), [[added], [known, added]]);
 });
 
 test('without sharing, only published text is compared: no builds, no unfinished work, no merge programs', async (t) => {
