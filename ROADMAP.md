@@ -39,7 +39,7 @@ Each member sets their own:
 - Metrics view (Ctrl+G): tokens and active agents over time, tokens by member and by task, and queue wait, over 24h or 7d
 - GitHub repository linking during chat setup. Signed push webhooks and a slow fallback keep clean default-branch checkouts current while chat is open
 - Worker branches and PRs are published to the linked repository. Clan-leader approval and passing GitHub checks gate merges, and the clan can follow the PR from chat
-- Collision warnings: clones that run `clqn share on` compare unfinished work through hidden refs on `origin`, build it together, and warn Claude Code, Codex, and clqn's workers. Chat offers it once per clone, planners and workers steer around files being changed, and the pull request screen shows what each request collides with. `clqn check` and `clqn take` need no account
+- Collision warnings: clones that run `clqn share on` compare unfinished work through hidden refs on `origin`, build it together, and warn Claude Code, Codex, and clqn's workers. Chat offers it once per clone, planners and workers steer around files being changed, and the pull request screen shows what each request collides with. `clqn check`, `clqn diff`, and `clqn take` need no account
 - Plugin for Claude Code and Codex: collision warnings without the terminal app, an account, or a server. Edits that would conflict are stopped once before they are written
 - The API runs on Google Cloud (Cloud Run + PostgreSQL)
 - Choose your agents: settings (Ctrl+S) list the agent CLIs on your machine (Claude Code, Codex), each on or off. Each one that's on is a worker the orchestrator can pick

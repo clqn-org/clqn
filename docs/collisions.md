@@ -17,7 +17,7 @@ It is off until you turn it on in a clone, and every teammate who wants to take 
 - **clqn chat.** The first time you open chat in a clone, clqn offers it once. You can change your answer any time with **Collisions** in settings (**Ctrl+S**).
 - **Terminal.** Run `clqn share on`. This also adds warnings to Claude Code and Codex in this clone.
 
-Each one first shows what would be shared and asks. An agent cannot skip that: turning it on takes a code that clqn prints only together with the terms. clqn then finds a build check, such as `npm run typecheck`, and tries it on a clean copy of the project.
+Each one first shows what would be shared and asks. For an agent acting for you, turning it on takes a code that clqn prints only together with those terms. The code works once, within an hour, and only while nothing in the terms has changed. The agent is told to wait for your yes, but clqn can't see whether it did. clqn then finds a build check, such as `npm run typecheck`, and tries it on a clean copy of the project.
 
 Codex runs new hooks only after you trust them: open `/hooks` in the CLI, or **Settings > Hooks** in the ChatGPT desktop app. In Claude Code, start a new session. Hooks run on your computer, so cloud sessions are not covered.
 
@@ -46,23 +46,28 @@ Add `--json` for scripts. You rarely need this command, because the same informa
 | clqn's orchestrator | When it plans a task | It sees which files are being changed and by whom. It tells the worker to steer around them, or asks you whether to wait |
 | clqn workers | When a task starts | The worker is told which files to leave alone unless the task needs them |
 | Claude Code and Codex | When a session starts | The agent is told which files other people are changing |
-| Claude Code and Codex | Before each file edit | clqn tries the edit as a merge. If it would add a conflict, the agent is stopped once and shown the teammate's lines. It can work around them, or make the edit again and it goes through |
-| Claude Code and Codex | After you send a prompt, and after each file edit | A background hook compares and builds, and tells the agent about new collisions. Claude Code also wakes up if it has just finished |
+| Claude Code and Codex | Before an edit with their file tools | clqn tries the edit as a merge. If it would add a conflict, the agent is stopped once and shown the teammate's lines. It can work around them, or make the edit again and it goes through |
+| Claude Code and Codex | After you send a prompt, and after an edit with their file tools | A background hook compares and builds, and tells the agent about new collisions. Claude Code also wakes up if it has just finished |
 | clqn workers | Every minute, and before a worker finishes | The worker is told in its running session, so it can adjust before its pull request opens |
 | clqn chat | Every minute while chat is open | The sidebar lists who is changing what, and the status line shows collisions with your checkout and your workers |
 | Pull requests in chat | While the pull request screen (**Ctrl+L**) is open | The selected pull request lists the open pull requests and unfinished work it conflicts with, or breaks the build with |
+
+Changes an agent makes with shell commands, moved and deleted files, and notebooks are not checked beforehand. The next background check covers them.
 
 An agent hears about each collision once, and again only if it goes away and comes back. Agents are told to adjust their own side if it fits the task, and otherwise to say so. They are never told to edit a teammate's work.
 
 The pull request screen compares pull requests as text even when sharing is off, because they are already on GitHub. It builds them together, and compares them with unfinished work, only when sharing is on. It says so when something could not be compared.
 
-## Pick up a teammate's work
+## Look at or pick up a teammate's work
 
 ```sh
+clqn diff ben
 clqn take ben
 ```
 
-This opens Ben's latest shared work in a new worktree beside your clone, on its own branch, as one commit. Start your own agent there. Ben's copy is not changed, so let Ben know you are taking over.
+`diff` shows Ben's changes to the files you are both changing. Add `--all` for everything Ben changed.
+
+`take` opens Ben's latest shared work in a new worktree beside your clone, on its own branch, as one commit. Start your own agent there. Ben's copy is not changed, so let Ben know you are taking over.
 
 ## What is shared
 
@@ -74,7 +79,7 @@ clqn never commits, stashes, or changes files in your checkout. It writes a snap
 
 **Anyone who can read the repository can read the snapshots. In a public repository, that is everyone.** If you paste a secret into a tracked file, treat it as leaked, as you would after a push. Snapshots may stay in the host's storage after the ref is removed.
 
-In chat, the names, branch or task titles, and file names of shared unfinished work are also given to the orchestrator and to workers, so they reach those agents' model providers. File contents are not, and neither are the names of files you have not added yet.
+The names, branch or task titles, and file names of shared unfinished work are given to your team's agents, so they reach those agents' model providers. An agent whose work collides with yours, or that runs `clqn diff`, also sees your changed lines or the build errors. The names of files you have not added yet stay with your own agents.
 
 Names are not verified. Anyone who can push to the repository can share work under any name.
 
@@ -88,6 +93,7 @@ To see whether merged work still builds, clqn builds it in a temporary copy insi
 - The build gets only the environment variables needed to find and run tools. Tokens, database addresses, and other variables from your terminal are left out.
 - A build runs only with a `package.json`, lockfile, `Makefile`, and similar files that match your own or the current default branch. If a teammate's work brings different ones, clqn does not build it. This avoids surprises from new dependencies and scripts, but cannot recognize every file a build might run.
 - A failure is reported only when each side builds alone.
+- Merge programs from your Git configuration are never started. Git's own text merge is used for those files instead.
 - Results are remembered, builds run one at a time, and each stops after five minutes.
 
 Choose your own command, or compare text only:
@@ -105,7 +111,9 @@ The command must work in a clean checkout. If it needs generated files, include 
 clqn share off
 ```
 
-This stops sharing, removes your snapshots from `origin`, and removes the agent warnings. Your work is not changed.
+This stops sharing, ends any check or build that is still running for this clone, removes your snapshots from `origin`, and removes the agent warnings. Your work is not changed.
+
+You agreed to share with one repository. If `origin` changes to another one later, clqn uploads and builds nothing until you turn sharing on again.
 
 ## Limits
 

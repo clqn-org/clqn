@@ -34,6 +34,8 @@ Use it whichever way suits you. Both share the same settings, so a team can mix 
 
 ## Use the plugin
 
+The plugin runs on Node.js, so `node` 22.12 or newer has to be on your `PATH`.
+
 **Claude Code**, in the terminal, the desktop app, and VS Code:
 
 ```sh

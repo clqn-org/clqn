@@ -26,6 +26,7 @@ Most of the time you only need `clqn`: it signs you in, lets you pick or create 
 | `clqn share on` / `clqn share off` | Start or stop sharing this clone's unfinished work with teammates, and warning its agents about [collisions](collisions.md) |
 | `clqn share terms` | Show what turning sharing on would upload and run |
 | `clqn check` | Compare your unfinished work with your teammates' |
+| `clqn diff <teammate>` | Show a teammate's unfinished changes to the files you are both changing. Add `--all` for all of their changes |
 | `clqn take <teammate>` | Open a teammate's unfinished work in a new worktree |
 | `clqn health` | Check that the server is up |
 
