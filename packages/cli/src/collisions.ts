@@ -120,6 +120,9 @@ async function settings(root: string, signal?: AbortSignal) {
 
 // The workspace when this clone shares its unfinished work. Anything else, including a folder without Git, is off.
 export async function sharingWorkspace(cwd: string, signal?: AbortSignal): Promise<Workspace | undefined> {
+  // One local lookup answers for most repositories. Hooks run this before every edit, wherever clqn is off too.
+  const on = await gitResult(cwd, ['config', '--get', 'clqn.name'], signal, { allow: [1, 128] }).catch(() => undefined);
+  if (!on?.stdout.trim()) return undefined;
   const found = await workspace(cwd, signal).catch(() => undefined);
   return found?.name && found.clone ? found : undefined;
 }
@@ -400,7 +403,27 @@ export interface CheckOptions {
   signal?: AbortSignal | undefined;
 }
 
+const latestPath = (work: Workspace) => join(work.gitDir, 'clqn', 'latest.json');
+
+// The last finished check of this worktree, if it is recent. Hooks that hold up an agent read this instead of
+// starting a check of their own.
+export async function readLatest(work: Workspace): Promise<Check | undefined> {
+  try {
+    const saved = JSON.parse(await readFile(latestPath(work), 'utf8')) as { at: number; name: string; check: Check };
+    return Date.now() - saved.at < day && saved.name === work.name ? saved.check : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function checkCollisions(work: Workspace, options: CheckOptions = {}): Promise<Check> {
+  const check = await compareCheckout(work, options);
+  await mkdir(join(work.gitDir, 'clqn'), { recursive: true });
+  await writeFile(latestPath(work), JSON.stringify({ at: Date.now(), name: work.name, check }));
+  return check;
+}
+
+async function compareCheckout(work: Workspace, options: CheckOptions): Promise<Check> {
   const { signal } = options;
   if (!work.name || !work.clone) throw new Error('Turn on sharing first: clqn share on');
   const base = `refs/remotes/origin/${work.base}`;
@@ -668,7 +691,7 @@ export const otherWork = (unfinished: Unfinished[], taskId: string | null | unde
   unfinished.filter(({ branch }) => !taskId || branch !== `clqn/task-${taskId}`);
 
 // The same for an agent about to start work.
-export function unfinishedNote(unfinished: Unfinished[], taskId: string): string {
+export function unfinishedNote(unfinished: Unfinished[], taskId?: string): string {
   const others = otherWork(unfinished, taskId);
   if (!others.length) return '';
   const lines = others.map((entry) => {

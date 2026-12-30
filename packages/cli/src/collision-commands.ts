@@ -1,9 +1,9 @@
+import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
 import { agentHook } from './agent-hooks.js';
-import { type Runtime, runtimes } from './agent-session.js';
 import {
   type Check,
   checkCollisions,
@@ -15,6 +15,7 @@ import {
   workspace,
 } from './collisions.js';
 import { git, inside, unusedPath } from './git.js';
+import { type Runtime, runtimes } from './runtimes.js';
 import { chosenBuild, defaultName, disableSharing, enableSharing, sharingTerms } from './sharing.js';
 import { plain } from './text.js';
 
@@ -60,20 +61,37 @@ export function describeCheck(check: Check): string {
   return lines.join('\n');
 }
 
-async function turnOn(
-  options: { name?: string; build?: string | false; hooks: boolean; yes?: boolean; path: string },
-  output: Output,
-) {
+interface ShareOptions {
+  name?: string;
+  build?: string | false;
+  hooks?: boolean;
+  agree?: string;
+  path: string;
+}
+
+// What this person would agree to, with a code that changes whenever that does. Someone acting for them, such as a
+// coding agent, can only pass the code on after the terms were printed.
+async function shareTerms(options: ShareOptions, plugin: boolean) {
   const current = await workspace(options.path);
   const name = options.name === undefined ? await defaultName(current) : mateName(options.name);
   if (!name) throw new Error('Choose the name teammates will see: clqn share on --name <name>');
   const build = options.build ?? (await chosenBuild(current));
-  if (!options.yes) {
+  // A plugin brings its own hooks.
+  const hooks = !plugin && options.hooks !== false;
+  const terms = `Teammates see you as "${name}".\n${await sharingTerms(current, build, hooks)}`;
+  return { current, name, build, hooks, terms, code: createHash('sha256').update(terms).digest('hex').slice(0, 8) };
+}
+
+async function turnOn(options: ShareOptions, plugin: boolean, output: Output) {
+  const { current, name, build, hooks, terms, code } = await shareTerms(options, plugin);
+  if (options.agree !== code) {
     if (!process.stdin.isTTY || !process.stdout.isTTY)
-      throw new Error('Sharing uploads your unfinished changes to origin. Add --yes to confirm');
+      throw new Error(
+        `Sharing is still off. Show these terms to the person whose work this is, and ask them first:\n${terms}\nOnly after they say yes, run the same command with --agree ${code}`,
+      );
     const terminal = createInterface({ input: process.stdin, output: process.stdout });
     const answer = await terminal.question(
-      `Share your unfinished work as "${name}"?\n${await sharingTerms(current, build)}\n${build ? 'Use --no-build to skip building.\n' : ''}Continue? [y/N] `,
+      `Share your unfinished work?\n${terms}\n${build ? 'Use --no-build to skip building.\n' : ''}Continue? [y/N] `,
     );
     terminal.close();
     if (!/^y(es)?$/i.test(answer.trim())) {
@@ -81,7 +99,7 @@ async function turnOn(
       return;
     }
   }
-  const { work, notes, proof } = await enableSharing(current, { name, build, hooks: options.hooks });
+  const { work, notes, proof } = await enableSharing(current, { name, build, hooks });
   const check = await checkCollisions(work);
   // Prove the command works in a clean copy now, instead of silently skipping every comparison later.
   const built = await proof;
@@ -129,7 +147,8 @@ const readInput = async () => {
   return Buffer.concat(chunks).toString('utf8');
 };
 
-export function addCollisionCommands(program: Command, output: Output) {
+// A plugin carries the same commands, without the hooks that personal settings files would add.
+export function addCollisionCommands(program: Command, output: Output, plugin = false) {
   program
     .command('check')
     .description('Compare your unfinished work with your teammates’ before anyone commits')
@@ -157,16 +176,29 @@ export function addCollisionCommands(program: Command, output: Output) {
           : 'Not sharing. Turn it on with clqn share on.',
       );
     });
-  share
-    .command('on')
+  const choices = (command: Command) => {
+    command
+      .option('--name <name>', 'name teammates see (defaults to your Git user name)')
+      .option(
+        '--build <command>',
+        'command that shows whether merged work builds (defaults to the project’s type check)',
+      )
+      .option('--no-build', 'compare text only; never run teammates’ code')
+      .option('--path <directory>', 'checkout to share', '.');
+    return plugin
+      ? command
+      : command.option('--no-hooks', 'do not add warnings to Claude Code and Codex in this clone');
+  };
+  choices(share.command('terms'))
+    .description('Show what turning sharing on would upload and run, without changing anything')
+    .action(async (options: ShareOptions) => {
+      const { name, build, terms, code } = await shareTerms(options, plugin);
+      output({ name, build: build || null, terms, code }, `${terms}\nTo agree: clqn share on --agree ${code}`);
+    });
+  choices(share.command('on'))
     .description('Upload changes to tracked files to a hidden ref on origin, and warn agents about collisions')
-    .option('--name <name>', 'name teammates see (defaults to your Git user name)')
-    .option('--build <command>', 'command that shows whether merged work builds (defaults to the project’s type check)')
-    .option('--no-build', 'compare text only; never run teammates’ code')
-    .option('--no-hooks', 'do not add warnings to Claude Code and Codex in this clone')
-    .option('--yes', 'skip the confirmation')
-    .option('--path <directory>', 'checkout to share', '.')
-    .action((options) => turnOn(options, output));
+    .option('--agree <code>', 'the code that clqn share terms prints, instead of answering a question')
+    .action((options: ShareOptions) => turnOn(options, plugin, output));
   share
     .command('off')
     .description('Stop sharing, remove your work from origin, and remove the agent warnings')
@@ -188,20 +220,17 @@ export function addCollisionCommands(program: Command, output: Output) {
 
   program
     .command('hook <agent>', { hidden: true })
-    .description('Report new collisions to a coding agent')
-    .action(async (agent: string) => {
+    .description('Answer a coding agent’s hook event')
+    .option('--introduce', 'mention clqn once in a repository where it is off')
+    .action(async (agent: string, options: { introduce?: boolean }) => {
       if (!runtimes.includes(agent as Runtime)) throw new Error('Use claude or codex');
       // Nobody is watching this process, so never open a sign-in window.
       process.env.GCM_INTERACTIVE ??= 'never';
-      const warning = await agentHook(await readInput());
-      if (!warning) return;
-      if (agent === 'claude') {
-        // Exit code 2 delivers stderr to Claude, waking the session if it is idle.
-        console.error(warning.text);
+      const reply = await agentHook(agent as Runtime, await readInput(), options);
+      if (reply?.answer) console.log(JSON.stringify(reply.answer));
+      if (reply?.wake) {
+        console.error(reply.wake);
         process.exitCode = 2;
-      } else
-        console.log(
-          JSON.stringify({ hookSpecificOutput: { hookEventName: warning.event, additionalContext: warning.text } }),
-        );
+      }
     });
 }

@@ -1,5 +1,4 @@
 import { setAgentHooks } from './agent-hooks.js';
-import { installedRuntimes, type Runtime } from './agent-session.js';
 import { type BuildResult, buildTree, detectBuild } from './collision-build.js';
 import {
   canShare,
@@ -11,6 +10,7 @@ import {
   workspace,
 } from './collisions.js';
 import { command, git, localRepository, redactOutput } from './git.js';
+import { installedRuntimes, type Runtime } from './runtimes.js';
 import type { Choose, Print } from './setup.js';
 
 // The build command this member chose, or a detected one. False when they chose to compare text only.
@@ -18,7 +18,7 @@ export const chosenBuild = async (work: Workspace): Promise<string | false | und
   work.textOnly ? false : (work.build ?? (await detectBuild(work.root)));
 
 // Everything a member agrees to when they turn sharing on. Must be fully readable before a yes counts.
-export async function sharingTerms(work: Workspace, build: string | false | undefined): Promise<string> {
+export async function sharingTerms(work: Workspace, build: string | false | undefined, hooks = true): Promise<string> {
   const url = redactOutput(await git(work.root, ['remote', 'get-url', 'origin']));
   const slug = await localRepository(work.root).then(
     ({ repository }) => repository,
@@ -36,7 +36,7 @@ export async function sharingTerms(work: Workspace, build: string | false | unde
   return [
     `Your unfinished changes to tracked files are uploaded to a hidden ref on origin; ${readers}. New files stay here until you git add them.`,
     build && `To find work that breaks together, "${build}" runs on teammates' unfinished code on this machine.`,
-    "Claude Code and Codex get hooks in this clone that warn them. Names of files being changed go to your team's agents and their model providers.",
+    `${hooks ? 'Claude Code and Codex get hooks in this clone that warn them. ' : ''}Names of files being changed go to your team's agents and their model providers.`,
   ]
     .filter(Boolean)
     .join('\n');

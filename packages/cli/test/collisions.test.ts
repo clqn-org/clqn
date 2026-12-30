@@ -491,9 +491,19 @@ test('the commands share, compare, take over, and stop from a terminal without s
     execute(process.execPath, [...sourceNodeArgs, cli, ...args], { cwd: bob, encoding: 'utf8' });
 
   await assert.rejects(run('check'), /clqn share on/);
-  await assert.rejects(run('share', 'on', '--no-hooks'), /Add --yes to confirm/);
+  // Nobody can turn it on without the terms having been printed, and a code for other terms does not count.
+  await assert.rejects(run('share', 'on', '--no-hooks'), (error: Error & { stderr: string }) => {
+    assert.match(error.stderr, /Sharing is still off[\s\S]*uploaded to a hidden ref[\s\S]*--agree [0-9a-f]{8}/);
+    return true;
+  });
+  const terms = async (...args: string[]) => JSON.parse((await run('--json', 'share', 'terms', ...args)).stdout);
+  const renamed = await terms('--no-hooks', '--name', 'someone');
+  await assert.rejects(run('share', 'on', '--no-hooks', '--agree', renamed.code), /Sharing is still off/);
   assert.equal(await sharingWorkspace(bob), undefined);
-  assert.match((await run('share', 'on', '--no-hooks', '--yes')).stdout, /Sharing as bob-jones/);
+  assert.match(
+    (await run('share', 'on', '--no-hooks', '--agree', (await terms('--no-hooks')).code)).stdout,
+    /Sharing as bob-jones/,
+  );
   await writeFile(join(bob, 'shared.txt'), 'one\nBOB\nthree\n');
   const { stdout } = await run('check');
   assert.match(stdout, /You \(bob-jones\): 1 file changed/);

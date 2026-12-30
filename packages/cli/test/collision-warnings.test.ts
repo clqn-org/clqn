@@ -50,13 +50,13 @@ test('each agent session hears about a collision once, and again if it returns',
   await f.write(alice.root, { 'shared.txt': 'one\nALICE\nthree\n' });
   await checkCollisions(alice);
   const collide = () => f.write(bob.root, { 'shared.txt': 'one\nBOB\nthree\n' });
-  const event = (session: string) =>
-    agentHook(JSON.stringify({ session_id: session, cwd: bob.root, hook_event_name: 'PostToolUse' }));
+  const event = async (session: string) =>
+    (await agentHook('claude', JSON.stringify({ session_id: session, cwd: bob.root, hook_event_name: 'PostToolUse' })))
+      ?.wake;
   assert.equal(await event('one'), undefined);
   await collide();
   const warned = await event('one');
-  assert.equal(warned?.event, 'PostToolUse');
-  assert.match(warned?.text ?? '', /alice \(main\) changed the same lines in shared\.txt/);
+  assert.match(warned ?? '', /alice \(main\) changed the same lines in shared\.txt/);
   assert.equal(await event('one'), undefined);
   assert.ok(await event('two'), 'another session has not heard yet');
   await f.write(bob.root, { 'shared.txt': 'one\ntwo\nthree\n' });
@@ -69,8 +69,8 @@ test('each agent session hears about a collision once, and again if it returns',
   delete process.env.CLQN_AGENT_PROFILE;
   const both = await Promise.all([event('four'), event('four'), event('four')]);
   assert.equal(both.filter(Boolean).length, 1, 'simultaneous edits report once');
-  assert.equal(await agentHook(JSON.stringify({ cwd: f.seed })), undefined, 'a clone that is not sharing');
-  assert.equal(await agentHook(JSON.stringify({ cwd: f.root })), undefined, 'a folder without Git');
+  assert.equal(await agentHook('claude', JSON.stringify({ cwd: f.seed })), undefined, 'a clone that is not sharing');
+  assert.equal(await agentHook('codex', JSON.stringify({ cwd: f.root })), undefined, 'a folder without Git');
 });
 
 const collision = (file: string): Collision => ({

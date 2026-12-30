@@ -1,9 +1,33 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { access, appendFile, lstat, mkdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import {
+  access,
+  appendFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { type Runtime, runtimeNames, runtimes } from './agent-session.js';
-import { checkCollisions, collisionKeys, collisionWarning, sharingWorkspace, type Workspace } from './collisions.js';
+import {
+  canShare,
+  checkCollisions,
+  collisionKeys,
+  collisionWarning,
+  readLatest,
+  sharingWorkspace,
+  unfinishedNote,
+  unfinishedWork,
+  type Workspace,
+  workspace,
+} from './collisions.js';
 import { gitResult } from './git.js';
+import { stopEdit } from './pre-edit.js';
+import { type Runtime, runtimeNames, runtimes } from './runtimes.js';
 
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json =>
@@ -13,18 +37,21 @@ const object = (value: unknown): Json =>
 const files: Record<Runtime, string> = { claude: '.claude/settings.local.json', codex: '.codex/hooks.json' };
 const marker = 'clqn hook ';
 
-// Runs beside the agent after a prompt or an edit, so neither waits for it.
-function entries(runtime: Runtime) {
-  const handler = {
-    type: 'command',
-    command: `${marker}${runtime}`,
-    timeout: 600,
-    // Claude Code also wakes an idle session, so a collision in the last edit is not left for the next prompt.
-    ...(runtime === 'claude' ? { asyncRewake: true } : { async: true }),
-  };
+export type Handler = Json & { type: 'command'; command: string };
+
+// What each agent runs, and when. Shared by personal settings files and the plugins, which start clqn differently.
+export function hookGroups(runtime: Runtime, handler: Handler) {
+  const edits = 'Edit|Write|MultiEdit|NotebookEdit';
+  // These hold the agent up, so they only read what an earlier check found.
+  const quick = { ...handler, timeout: 15 };
+  // These compare, fetch, and build beside the agent. Claude Code also wakes an idle session, so a collision in the
+  // last edit is not left for the next prompt.
+  const background = { ...handler, timeout: 600, ...(runtime === 'claude' ? { asyncRewake: true } : { async: true }) };
   return {
-    UserPromptSubmit: { hooks: [handler] },
-    PostToolUse: { matcher: 'Edit|Write|NotebookEdit', hooks: [handler] },
+    SessionStart: [{ hooks: [quick] }],
+    UserPromptSubmit: [{ hooks: [background] }],
+    PreToolUse: [{ matcher: edits, hooks: [quick] }],
+    PostToolUse: [{ matcher: edits, hooks: [background] }],
   };
 }
 
@@ -80,8 +107,9 @@ export async function setAgentHooks(work: Workspace, installed: Runtime[], on: b
       continue;
     }
     if (on) {
-      for (const [event, group] of Object.entries(entries(runtime)))
-        next[event] = [...((next[event] as unknown[] | undefined) ?? []), group];
+      const groups = hookGroups(runtime, { type: 'command', command: `${marker}${runtime}` });
+      for (const [event, added] of Object.entries(groups))
+        next[event] = [...((next[event] as unknown[] | undefined) ?? []), ...added];
       await ignore(work, root, files[runtime]);
     }
     const { hooks: _, ...rest } = settings ?? {};
@@ -154,15 +182,9 @@ async function alone(directory: string, task: () => Promise<void>) {
 
 type Told = Record<string, string[]>;
 
-// Handles one hook event. Returns the text to give the agent, if there is anything new to say.
-export async function agentHook(
-  input: string,
-  cwd = process.cwd(),
-): Promise<{ event: string; text: string } | undefined> {
-  // clqn's own workers hear about collisions from the chat that runs them.
-  if (process.env.CLQN_AGENT_PROFILE !== undefined) return undefined;
-  const event = object(JSON.parse(input));
-  const work = await sharingWorkspace(typeof event.cwd === 'string' ? event.cwd : cwd);
+// Compares this checkout with everyone's. Returns a warning about what this session has not heard yet.
+async function newCollisions(event: Json, cwd: string): Promise<string | undefined> {
+  const work = await sharingWorkspace(cwd);
   if (!work) return undefined;
   const directory = join(work.gitDir, 'clqn');
   const toldPath = join(directory, 'told.json');
@@ -189,5 +211,68 @@ export async function agentHook(
       JSON.stringify(Object.fromEntries([...recent, [session, collisions.flatMap(collisionKeys)]])),
     );
   });
-  return found.length ? { event: String(event.hook_event_name ?? ''), text: found.join('\n\n') } : undefined;
+  return found.length ? found.join('\n\n') : undefined;
+}
+
+const stoppedLifetime = 2 * 24 * 60 * 60 * 1000;
+
+// Tells a new session what others are changing. In a repository where clqn is off, a plugin mentions itself once.
+async function sessionStart(cwd: string, introduce: boolean): Promise<Json | undefined> {
+  const work = await sharingWorkspace(cwd);
+  if (work) {
+    const stopped = join(work.gitDir, 'clqn', 'stopped');
+    for (const name of await readdir(stopped).catch(() => [] as string[])) {
+      const path = join(stopped, name);
+      const made = await stat(path).catch(() => undefined);
+      if (made && Date.now() - made.mtimeMs > stoppedLifetime) await rm(path, { force: true });
+    }
+    const latest = await readLatest(work);
+    const note = latest && unfinishedNote(unfinishedWork({ ...latest, files: [] }));
+    return note ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: note } } : undefined;
+  }
+  if (!introduce) return undefined;
+  const found = await workspace(cwd).catch(() => undefined);
+  if (!found || found.asked || !(await canShare(found).catch(() => false))) return undefined;
+  const introduced = await writeFile(join(found.commonDir, 'clqn-introduced'), '', { flag: 'wx' }).then(
+    () => false,
+    () => true,
+  );
+  if (introduced) return undefined;
+  return {
+    systemMessage:
+      'clqn can warn your agent when your work collides with a teammate’s, before anyone commits. It is off in this repository. Ask “set up clqn” to see what it shares and turn it on.',
+  };
+}
+
+export interface HookReply {
+  // Printed as the hook's JSON answer.
+  answer?: Json;
+  // Delivered by exiting with code 2, which wakes an idle Claude Code session.
+  wake?: string;
+}
+
+// Handles one event from an agent.
+export async function agentHook(
+  runtime: Runtime,
+  input: string,
+  options: { cwd?: string; introduce?: boolean } = {},
+): Promise<HookReply | undefined> {
+  // clqn's own workers hear about collisions from the chat that runs them.
+  if (process.env.CLQN_AGENT_PROFILE !== undefined) return undefined;
+  const event = object(JSON.parse(input));
+  const cwd = typeof event.cwd === 'string' ? event.cwd : (options.cwd ?? process.cwd());
+  const hookEventName = String(event.hook_event_name ?? '');
+  if (hookEventName === 'SessionStart') {
+    const answer = await sessionStart(cwd, options.introduce ?? false);
+    return answer && { answer };
+  }
+  if (hookEventName === 'PreToolUse') {
+    const permissionDecisionReason = await stopEdit(event, cwd);
+    if (!permissionDecisionReason) return undefined;
+    return { answer: { hookSpecificOutput: { hookEventName, permissionDecision: 'deny', permissionDecisionReason } } };
+  }
+  const warning = await newCollisions(event, cwd);
+  if (!warning) return undefined;
+  if (runtime === 'claude') return { wake: warning };
+  return { answer: { hookSpecificOutput: { hookEventName, additionalContext: warning } } };
 }

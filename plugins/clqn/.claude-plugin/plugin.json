@@ -1,0 +1,19 @@
+{
+  "name": "clqn",
+  "displayName": "clqn",
+  "version": "0.5.0",
+  "description": "Warns your agent when a teammate's unfinished work collides with yours, before anyone commits. No server or account.",
+  "author": {
+    "name": "clqn",
+    "url": "https://clqn.org/"
+  },
+  "homepage": "https://clqn.org/",
+  "repository": "https://github.com/clqn-org/clqn",
+  "license": "MIT",
+  "keywords": [
+    "git",
+    "merge conflicts",
+    "teams",
+    "collaboration"
+  ]
+}
