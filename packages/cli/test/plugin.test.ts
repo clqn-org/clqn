@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -99,6 +99,8 @@ test('edits that fit beside a teammate’s work are not held up', async (t) => {
   });
   await allowed('Write', { file_path: join(f.root, 'outside.txt'), content: 'elsewhere' });
   await allowed('Bash', { command: 'echo hi' });
+  // Claude Code refuses this one, because the text is there more than once.
+  await allowed('Edit', change(f.toolbar, 'e', 'E'));
   // An edit is judged by the conflicts it adds, not by ones already there.
   await f.write(f.jonas.root, { 'src/toolbar.txt': 'title\nrefresh\nshare\nsearch\nhelp\nsettings\nquit\n' });
   await allowed('Edit', change(f.toolbar, 'quit\n', 'leave\n'));
@@ -127,8 +129,23 @@ test('every way of writing a file is tried as a merge, with Windows line endings
   assert.equal(await stopEdit(harmless, f.jonas.root), undefined, 'line endings alone are not a conflict');
 });
 
+test('only ordinary files of a sensible size are read before an edit', async (t) => {
+  const f = await twoPeople(t);
+  const write = (session: string) =>
+    stopEdit(edit(f.jonas, 'Write', { file_path: f.toolbar, content: 'title\nshare\nquit\n' }, session), f.jonas.root);
+  assert.ok(await write('a file'));
+  await f.write(f.jonas.root, { 'src/toolbar.txt': 'x'.repeat(1024 * 1024 + 1) });
+  assert.equal(await write('huge'), undefined);
+  await rm(f.toolbar);
+  await mkdir(f.toolbar);
+  assert.equal(await write('a folder'), undefined);
+  await rm(f.toolbar, { recursive: true });
+  await symlink(f.root, f.toolbar, 'junction');
+  assert.equal(await write('a link'), undefined);
+});
+
 test('Codex patches are read file by file', () => {
-  const [first, second, third, ...rest] = patchEdits(
+  const [first, second, ...rest] = patchEdits(
     patch(
       '*** Update File: a.txt',
       '@@ function a',
@@ -151,13 +168,19 @@ test('Codex patches are read file by file', () => {
   );
   assert.deepEqual(rest, []);
   assert.equal(first?.path, 'a.txt');
-  assert.equal(first?.apply('one\ntwo\nthree\nfour\n'), 'one\nTWO\nthree\nFOUR\n');
+  // The change is below the line that Codex names, not at the first match.
+  const before = 'one\ntwo\nfunction a\none\ntwo\nthree\nfour\n';
+  assert.equal(first?.apply(before), 'one\ntwo\nfunction a\none\nTWO\nthree\nFOUR\n');
+  assert.equal(first?.apply('one\ntwo\nthree\nfour\n'), undefined, 'without that line the place is unknown');
   assert.equal(first?.apply('something else'), undefined);
   assert.equal(second?.path, 'new/b.txt');
   assert.equal(second?.apply(undefined), 'hello\nworld\n');
-  assert.equal(third?.path, 'd.txt');
-  assert.equal(third?.apply('x\n'), '$& y\n', 'replacement patterns are plain text');
   assert.deepEqual(patchEdits('not a patch'), []);
+  const update = (...lines: string[]) => patchEdits(patch('*** Update File: a.txt', ...lines).command)[0]!;
+  assert.equal(update('@@', '-x', '+$& y').apply('xx\nx\n'), 'xx\n$& y\n', 'whole lines, and no patterns');
+  assert.equal(update('@@', '-x', '+y', '*** End of File').apply('x\nx\n'), 'x\ny\n');
+  assert.equal(update('@@', '-x', '-y').apply('x\ny\nz\n'), 'z\n');
+  assert.equal(update('@@', '+new').apply('x\n'), undefined, 'a patch that does not say where is not guessed at');
 });
 
 test('the plugin works on its own: introduces itself once, asks before sharing, and guards edits', async (t) => {
@@ -204,6 +227,7 @@ test('the plugin works on its own: introduces itself once, asks before sharing, 
   const told = await hook('codex', { ...after, session_id: 'other' });
   assert.equal(told.code, 0);
   assert.match(JSON.parse(told.stdout).hookSpecificOutput.additionalContext, /maya \(dark-mode\)/);
+  assert.match((await plugin(kim, ['diff', 'maya'])).stdout, /\+dark mode/);
   await plugin(kim, ['share', 'off']);
   assert.deepEqual(await hook('claude', { ...conflicting, session_id: 'later' }), { code: 0, stdout: '', stderr: '' });
 });

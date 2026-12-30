@@ -3374,17 +3374,17 @@ function useColor() {
 var program = new Command();
 
 // packages/cli/src/collision-commands.ts
-import { createHash as createHash5 } from "node:crypto";
-import { realpath as realpath5 } from "node:fs/promises";
+import { createHash as createHash5, randomBytes as randomBytes2 } from "node:crypto";
+import { readFile as readFile5, realpath as realpath5, rm as rm5, writeFile as writeFile5 } from "node:fs/promises";
 import { basename as basename4, dirname as dirname5, join as join5 } from "node:path";
 import { createInterface } from "node:readline/promises";
 
 // packages/cli/src/agent-hooks.ts
 import { createHash as createHash4, randomUUID as randomUUID4 } from "node:crypto";
 import {
-  access as access3,
+  access as access4,
   appendFile,
-  lstat as lstat4,
+  lstat as lstat5,
   mkdir as mkdir4,
   readdir as readdir2,
   readFile as readFile4,
@@ -3398,8 +3398,7 @@ import { basename as basename3, dirname as dirname4, join as join4 } from "node:
 
 // packages/cli/src/collisions.ts
 import { createHash as createHash2, randomBytes, randomUUID as randomUUID2 } from "node:crypto";
-import { copyFile, lstat as lstat3, mkdir as mkdir2, readFile as readFile2, realpath as realpath3, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
-import { devNull as devNull2 } from "node:os";
+import { access as access2, copyFile, lstat as lstat3, mkdir as mkdir2, readFile as readFile2, realpath as realpath3, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
 import { join as join2 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -3589,6 +3588,10 @@ async function breaksTogether(target, trees, signal) {
     return { skipped: `${theirName}'s work does not build on its own yet` };
   return { output: together.output };
 }
+var allowed = ({ consent }) => !consent || access(consent).then(
+  () => true,
+  () => false
+);
 var queue = Promise.resolve();
 function buildTree(target, tree, signal) {
   const result = queue.then(async () => {
@@ -3599,6 +3602,7 @@ function buildTree(target, tree, signal) {
     const read = async () => JSON.parse(await readFile(cachePath, "utf8").catch(() => "{}"));
     const known = (await read().catch(() => ({})))[key];
     if (known) return known;
+    if (!await allowed(target)) throw new Error("Sharing was turned off");
     const built = await buildCopy(target, tree, signal);
     const all = Object.entries(await read().catch(() => ({}))).slice(1 - remembered);
     await writeFile(cachePath, JSON.stringify(Object.fromEntries([...all, [key, built]])));
@@ -3620,7 +3624,7 @@ async function removeLeftovers(parent) {
   }
 }
 async function buildCopy(target, tree, signal) {
-  const { root, commonDir, command: command2 } = target;
+  const { root, commonDir } = target;
   const installed2 = await realpath2(await installedRoot(target));
   const directory = join(commonDir, "clqn", `build-${randomUUID().slice(0, 8)}`);
   const index = `${directory}.index`;
@@ -3637,7 +3641,7 @@ async function buildCopy(target, tree, signal) {
     });
     const packages = manifests.map((file) => dirname2(file));
     for (const path2 of /* @__PURE__ */ new Set([".", ...packages])) await linkModules(installed2, directory, path2);
-    return await run(command2, directory, installed2, commonDir, signal);
+    return await run(target, directory, installed2, signal);
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => void 0);
     await rm(index, { force: true });
@@ -3665,12 +3669,13 @@ async function linkModules(root, copy, path2) {
     await symlink(workspacePackage ? join(copy, inner) : real, link, "junction").catch(() => void 0);
   }
 }
-function run(command2, directory, root, commonDir, signal) {
+function run(target, directory, installed2, signal) {
+  const { command: command2, commonDir } = target;
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => buildVariable.test(name))
   );
   const pathName = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
-  env[pathName] = [join(root, "node_modules", ".bin"), env[pathName]].filter(Boolean).join(delimiter);
+  env[pathName] = [join(installed2, "node_modules", ".bin"), env[pathName]].filter(Boolean).join(delimiter);
   Object.assign(env, { CI: "1", NO_COLOR: "1", CARGO_TARGET_DIR: join(commonDir, "clqn", "cargo") });
   return new Promise((resolve4, reject) => {
     const child = spawn(command2, {
@@ -3684,6 +3689,7 @@ function run(command2, directory, root, commonDir, signal) {
     });
     let output = "";
     let timedOut = false;
+    let revoked = false;
     const collect = (chunk) => {
       if (output.length < outputLimit) output += chunk.toString();
     };
@@ -3705,11 +3711,17 @@ function run(command2, directory, root, commonDir, signal) {
       timedOut = true;
       stop();
     }, timeout);
+    const watch = setInterval(async () => {
+      if (revoked || await allowed(target)) return;
+      revoked = true;
+      stop();
+    }, 500);
     signal?.addEventListener("abort", stop, { once: true });
     child.stdout.on("data", collect);
     child.stderr.on("data", collect);
     const done = () => {
       clearTimeout(timer);
+      clearInterval(watch);
       signal?.removeEventListener("abort", stop);
     };
     child.once("error", (error) => {
@@ -3719,6 +3731,7 @@ function run(command2, directory, root, commonDir, signal) {
     child.once("close", (code) => {
       done();
       if (signal?.aborted) reject(signal.reason);
+      else if (revoked) reject(new Error("Sharing was turned off"));
       else
         resolve4({
           ok: code === 0,
@@ -3762,7 +3775,8 @@ async function workspace(cwd, signal) {
     clone: config.get("clqn.clone"),
     build: config.get("clqn.build") || void 0,
     textOnly: config.get("clqn.build") === "",
-    mergeDrivers: [...config.keys()].some((key) => key.startsWith("merge.")),
+    mergeDrivers: [...config.keys()].filter((key) => key.startsWith("merge.")).map((key) => key.slice(6, -7)),
+    destination: config.get("clqn.destination"),
     asked: config.has("clqn.asked")
   };
 }
@@ -3847,17 +3861,22 @@ var commitTree = (work, tree, parents, message, date, signal) => git(
   signal,
   { env: identity(work.name, date) }
 );
-var emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+function withoutMergePrograms(names) {
+  const first = Number(process.env.GIT_CONFIG_COUNT) || 0;
+  return Object.assign(
+    { GIT_CONFIG_COUNT: String(first + names.length) },
+    ...names.map((name, index) => ({
+      [`GIT_CONFIG_KEY_${first + index}`]: `merge.${name}.driver`,
+      [`GIT_CONFIG_VALUE_${first + index}`]: "git merge-file -q %A %O %B || exit 1"
+    }))
+  );
+}
 async function merge(work, ours, theirs, signal) {
   const { stdout, code } = await gitResult(
     work.root,
-    [
-      ...work.mergeDrivers ? ["-c", `core.attributesFile=${devNull2}`] : [],
-      ...["merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", ours, theirs]
-    ],
+    ["merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", ours, theirs],
     signal,
-    // Merge programs run only for paths that attributes assign to them, so ignore the attributes in that case.
-    { allow: [1], ...work.mergeDrivers ? { env: { GIT_ATTR_SOURCE: emptyTree } } : {} }
+    { allow: [1], ...work.mergeDrivers?.length ? { env: withoutMergePrograms(work.mergeDrivers) } : {} }
   );
   const [tree, ...files2] = stdout.split("\0").filter(Boolean);
   if (!tree || !shaPattern.test(tree)) throw new Error("Git could not test the merge");
@@ -3869,6 +3888,12 @@ async function landed(work, base, baseTree, commit, signal) {
 }
 var treeOf = (work, commit, signal) => git(work.root, ["rev-parse", "--verify", `${commit}^{tree}`], signal);
 var changedFiles = (work, base, commit, signal) => gitFields(work.root, ["diff", "--name-only", "--no-renames", "-z", `${base}...${commit}`], signal);
+var consentPath = (work) => join2(work.commonDir, "clqn", "consent");
+var turnedOff = "Sharing was turned off";
+var consented = (work) => access2(consentPath(work)).then(
+  () => true,
+  () => false
+);
 async function compareWork(work, mine, other, signal) {
   const merged = await merge(work, mine.commit, other.commit, signal);
   if (merged.conflict) return { kind: "conflict", files: merged.files };
@@ -3883,10 +3908,11 @@ async function compareWork(work, mine, other, signal) {
   ])
     if (await foreignBuildInputs(work, tree, own, signal))
       return { kind: "skipped", reason: `${name} brings changed build settings or dependencies, so it was not built` };
-  if ((await settings(work.root, signal)).get("clqn.name") !== work.name)
-    return { kind: "skipped", reason: "Sharing was turned off" };
+  if (!await consented(work)) return { kind: "skipped", reason: turnedOff };
+  const problem = await destinationProblem(work, signal);
+  if (problem) return { kind: "skipped", reason: `Nothing was built, because ${problem}` };
   const broken = await breaksTogether(
-    { root: work.root, commonDir: work.commonDir, command: work.build },
+    { root: work.root, commonDir: work.commonDir, command: work.build, consent: consentPath(work) },
     { mine: mine.tree, theirs, combined: merged.tree, myName: mine.name, theirName: other.name },
     signal
   );
@@ -4005,7 +4031,8 @@ async function compareCheckout(work, options) {
     result.files = await changedFiles(work, base, commit, signal);
     const shared = options.includeNew ? files2.local : files2.shared;
     if (!options.includeNew) result.unshared = files2.unshared;
-    if (!await oneDestination(work, signal)) result.notes.push(`${elsewhere}, so your work was not shared`);
+    const problem = await destinationProblem(work, signal);
+    if (problem) result.notes.push(`Your work was not shared, because ${problem}`);
     else
       try {
         await exclusively(work, () => share(work, shared, parents, options.label, signal), signal);
@@ -4015,6 +4042,7 @@ async function compareCheckout(work, options) {
       }
     mine = { commit, tree: files2.local };
   }
+  if (!await consented(work)) throw new Error(turnedOff);
   try {
     await fetchMates(work, options.maxFetchAge, signal);
   } catch {
@@ -4041,6 +4069,7 @@ async function compareCheckout(work, options) {
       result.collisions.push({ kind: "build", with: others2, files: [], output: found.output });
     else if (found && !result.notes.includes(found.reason)) result.notes.push(found.reason);
   }
+  if (!await consented(work)) throw new Error(turnedOff);
   return result;
 }
 var elsewhere = "origin pushes to a different repository than it fetches from";
@@ -4049,12 +4078,15 @@ var address = (url) => {
   const full = ssh ? `${ssh[1]}/${ssh[2]}` : url.replace(/^[a-z][a-z0-9+.-]*:\/\/(?:[^/@]*@)?/i, "");
   return full.replace(/(\.git)?\/*$/i, "");
 };
-async function oneDestination(work, signal) {
+async function destinationProblem(work, signal) {
   const urls = [
     ...lines(await git(work.root, ["remote", "get-url", "--all", "origin"], signal)),
     ...lines(await git(work.root, ["remote", "get-url", "--push", "--all", "origin"], signal))
   ];
-  return urls.length === 2 && address(urls[0]) === address(urls[1]);
+  if (urls.length !== 2 || address(urls[0]) !== address(urls[1])) return elsewhere;
+  if (work.name && address(urls[0]) !== work.destination)
+    return "origin has changed since you agreed to share. Turn sharing on again to use the new one";
+  return void 0;
 }
 var lockWait = 3 * 60 * 1e3;
 async function exclusively(work, task, signal) {
@@ -4090,6 +4122,8 @@ var running = (pid) => {
 async function share(work, tree, parents, label, signal) {
   const now = await settings(work.root, signal);
   if (now.get("clqn.name") !== work.name || now.get("clqn.clone") !== work.clone) return;
+  await mkdir2(join2(work.commonDir, "clqn"), { recursive: true });
+  await writeFile2(consentPath(work), "");
   const ref2 = ownRef(work);
   const known = await entries(work, signal);
   const current = known.find((entry) => entry.ref === ref2);
@@ -4126,22 +4160,32 @@ var supported = async (root) => {
   const [major = 0, minor = 0] = ((await git(root, ["version"])).match(/\d+\.\d+/)?.[0] ?? "").split(".").map(Number);
   return major > 2 || major === 2 && minor >= 38;
 };
-var canShare = async (work) => await supported(work.root) && await oneDestination(work);
+var canShare = async (work) => await supported(work.root) && !await destinationProblem({ ...work, name: void 0 });
 var sharingDeclined = (work) => git(work.root, ["config", "--local", "clqn.asked", "true"]);
 async function turnSharingOn(work, name, build) {
   if (!await supported(work.root)) throw new Error("Update Git to 2.38 or newer to check for collisions");
-  if (!await oneDestination(work)) throw new Error(`Cannot share: ${elsewhere}`);
+  const problem = await destinationProblem({ ...work, name: void 0 });
+  if (problem) throw new Error(`Cannot share: ${problem}`);
+  const destination = address(await git(work.root, ["remote", "get-url", "origin"]));
   const clone = work.clone ?? randomBytes(4).toString("hex");
   await exclusively(work, async () => {
     if (work.name && work.name !== name) await withdraw(work);
-    const values = { base: work.base, clone, ...build === void 0 ? {} : { build: build || "" }, name };
+    const values = {
+      base: work.base,
+      clone,
+      destination,
+      ...build === void 0 ? {} : { build: build || "" },
+      name
+    };
     if (build === void 0)
       await gitResult(work.root, ["config", "--local", "--unset-all", "clqn.build"], void 0, { allow: [5] });
     await rm2(join2(work.commonDir, "clqn", "builds.json"), { force: true });
+    await mkdir2(join2(work.commonDir, "clqn"), { recursive: true });
+    await writeFile2(consentPath(work), "");
     for (const [key, value] of Object.entries(values))
       await git(work.root, ["config", "--local", `clqn.${key}`, value]);
   });
-  return { ...work, name, clone, build: build || void 0, textOnly: build === false };
+  return { ...work, name, clone, destination, build: build || void 0, textOnly: build === false };
 }
 async function withdraw(work) {
   if (!work.clone) return;
@@ -4155,14 +4199,20 @@ async function withdraw(work) {
 }
 async function turnSharingOff(work) {
   if (work.name) await git(work.root, ["config", "--local", "--unset-all", "clqn.name"]);
+  await rm2(consentPath(work), { force: true });
   await sharingDeclined(work);
   try {
-    await exclusively(work, () => withdraw(work));
+    await exclusively(work, async () => {
+      await rm2(consentPath(work), { force: true });
+      await withdraw(work);
+    });
   } catch {
     throw new Error("Sharing is off, but your last snapshot is still on origin. Run clqn share off again when online");
   }
   for (const { ref: ref2 } of await entries(work)) await git(work.root, ["update-ref", "-d", ref2]);
-  await rm2(join2(work.commonDir, "clqn"), { recursive: true, force: true });
+  await rm2(join2(work.commonDir, "clqn"), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(
+    () => void 0
+  );
 }
 var findMates = async (work, who) => {
   const query = who.toLowerCase();
@@ -4221,7 +4271,7 @@ If you can fit both changes together within your current task, adjust your side.
 
 // packages/cli/src/pre-edit.ts
 import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
-import { mkdir as mkdir3, readFile as readFile3, realpath as realpath4, rm as rm3, writeFile as writeFile3 } from "node:fs/promises";
+import { lstat as lstat4, mkdir as mkdir3, readFile as readFile3, realpath as realpath4, rm as rm3, writeFile as writeFile3 } from "node:fs/promises";
 import { basename as basename2, dirname as dirname3, join as join3, relative as relative3, resolve as resolve2, sep as sep3 } from "node:path";
 var object = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 var text = (value) => typeof value === "string" ? value : void 0;
@@ -4230,36 +4280,51 @@ var largestFile = 1024 * 1024;
 var shownChange = 3e3;
 function replace(content, from, to, all = false) {
   if (!from || !content.includes(from)) return void 0;
-  return all ? content.replaceAll(from, () => to) : content.replace(from, () => to);
+  if (all) return content.replaceAll(from, () => to);
+  return content.indexOf(from) === content.lastIndexOf(from) ? content.replace(from, () => to) : void 0;
+}
+function applyHunks(content, hunks) {
+  const lines2 = content.replace(/\n$/, "").split("\n");
+  let position = 0;
+  for (const { anchor, from, to, atEnd } of hunks) {
+    if (anchor) {
+      const found = lines2.findIndex((line, index) => index >= position && line.trim() === anchor);
+      if (found < 0) return void 0;
+      position = found + 1;
+    }
+    if (!from.length && !to.length) continue;
+    if (!from.length) return void 0;
+    const at = lines2.findIndex(
+      (_, index) => index >= position && (!atEnd || index + from.length === lines2.length) && from.every((line, offset) => lines2[index + offset] === line)
+    );
+    if (at < 0) return void 0;
+    lines2.splice(at, from.length, ...to);
+    position = at + to.length;
+  }
+  return lines2.map((line) => `${line}
+`).join("");
 }
 function patchEdits(patch) {
   const sections = unix(patch).split(/^\*\*\* (?=(?:Add|Update|Delete) File: |End Patch)/m);
   return sections.flatMap((section) => {
     const header = section.match(/^(Add|Update) File: (.+)\n/);
-    if (!header) return [];
+    if (!header || /^\*\*\* Move to: /m.test(section)) return [];
     const body = section.slice(header[0].length).replace(/\n$/, "").split("\n");
     if (header[1] === "Add") {
       const added = body.filter((line) => line.startsWith("+")).map((line) => `${line.slice(1)}
 `);
       return [{ path: header[2], apply: () => added.join("") }];
     }
-    const hunks = [{ from: [], to: [] }];
+    const hunks = [{ anchor: "", from: [], to: [] }];
     for (const line of body) {
-      if (line.startsWith("@@")) hunks.push({ from: [], to: [] });
-      if (/^(@@|\*\*\* )/.test(line)) continue;
+      if (line.startsWith("@@")) hunks.push({ anchor: line.slice(2).trim(), from: [], to: [] });
       const hunk = hunks.at(-1);
+      if (line === "*** End of File") hunk.atEnd = true;
+      if (/^(@@|\*\*\* )/.test(line)) continue;
       if (!line.startsWith("+")) hunk.from.push(line.slice(1));
       if (!line.startsWith("-")) hunk.to.push(line.slice(1));
     }
-    return [
-      {
-        path: header[2],
-        apply: (content) => hunks.filter(({ from, to }) => from.length || to.length).reduce(
-          (current, { from, to }) => current === void 0 ? void 0 : replace(current, from.join("\n"), to.join("\n")),
-          content
-        )
-      }
-    ];
+    return [{ path: header[2], apply: (content) => content === void 0 ? void 0 : applyHunks(content, hunks) }];
   });
 }
 function proposedEdits(tool, input) {
@@ -4297,7 +4362,7 @@ async function conflicts(work, ours, base, theirs) {
     await Promise.all(
       Object.entries({ ours, base, theirs }).map(([name, body]) => writeFile3(join3(directory, name), body))
     );
-    const codes = Array.from({ length: 127 }, (_, index) => index + 1);
+    const codes = [...Array.from({ length: 127 }, (_, index) => index + 1), 255];
     const { code } = await gitResult(
       directory,
       ["merge-file", "--stdout", "--quiet", "ours", "base", "theirs"],
@@ -4306,7 +4371,7 @@ async function conflicts(work, ours, base, theirs) {
         allow: codes
       }
     );
-    return code;
+    return code === 255 ? 0 : code;
   } finally {
     await rm3(directory, { recursive: true, force: true });
   }
@@ -4350,7 +4415,9 @@ async function stopEdit(event, cwd) {
     const file = relative3(root, join3(folder, basename2(absolute))).split(sep3).join("/");
     const mates = latest.mates.filter(({ files: files2 }) => files2.includes(file));
     if (!mates.length) continue;
-    const current = await readFile3(absolute, "utf8").then(unix, () => void 0);
+    const found = await lstat4(absolute).catch(() => void 0);
+    if (found && (!found.isFile() || found.size > largestFile)) continue;
+    const current = found && unix(await readFile3(absolute, "utf8"));
     const next = edit.apply(current);
     if (next === void 0 || next.length > largestFile) continue;
     for (const mate of mates) {
@@ -4376,7 +4443,7 @@ Fit your change around theirs, or copy their lines where you need the same thing
 
 // packages/cli/src/runtimes.ts
 import { constants } from "node:fs";
-import { access as access2, stat as stat3 } from "node:fs/promises";
+import { access as access3, stat as stat3 } from "node:fs/promises";
 import { delimiter as delimiter2, resolve as resolve3 } from "node:path";
 var runtimes = ["codex", "claude"];
 var runtimeNames = { claude: "Claude Code", codex: "Codex" };
@@ -4387,7 +4454,7 @@ async function installed(runtime, path2, platform) {
     directories.flatMap(
       (directory) => programNames(runtime, platform).map(async (name) => {
         const file = resolve3(directory, name);
-        await access2(file, constants.X_OK);
+        await access3(file, constants.X_OK);
         if (!(await stat3(file)).isFile()) throw new Error();
       })
     )
@@ -4406,14 +4473,14 @@ var object2 = (value) => value && typeof value === "object" && !Array.isArray(va
 var files = { claude: ".claude/settings.local.json", codex: ".codex/hooks.json" };
 var marker = "clqn hook ";
 function hookGroups(runtime, handler) {
-  const edits = "Edit|Write|MultiEdit|NotebookEdit";
+  const edits = "Edit|Write|MultiEdit";
   const quick = { ...handler, timeout: 15 };
   const background = { ...handler, timeout: 600, ...runtime === "claude" ? { asyncRewake: true } : { async: true } };
   return {
     SessionStart: [{ hooks: [quick] }],
     UserPromptSubmit: [{ hooks: [background] }],
     PreToolUse: [{ matcher: edits, hooks: [quick] }],
-    PostToolUse: [{ matcher: edits, hooks: [background] }]
+    PostToolUse: [{ matcher: `${edits}|NotebookEdit`, hooks: [background] }]
   };
 }
 var withoutOurs = (groups) => (Array.isArray(groups) ? groups : []).flatMap((group) => {
@@ -4488,7 +4555,7 @@ async function untouchable(root, file) {
   const tracked = await gitResult(root, ["ls-files", "--error-unmatch", "--", file], void 0, { allow: [1] });
   if (tracked.code === 0) return "is committed";
   for (const path2 of [dirname4(file), file])
-    if ((await lstat4(join4(root, path2)).catch(() => void 0))?.isSymbolicLink()) return "is a link";
+    if ((await lstat5(join4(root, path2)).catch(() => void 0))?.isSymbolicLink()) return "is a link";
   return void 0;
 }
 async function ignore(work, root, file) {
@@ -4499,14 +4566,19 @@ async function ignore(work, root, file) {
 `);
 }
 var lockLifetime = 15 * 60 * 1e3;
-async function alone(directory, task) {
+var hookFetch = 1e4;
+async function alone(directory, event, task) {
   const lock = join4(directory, "hook.lock");
   const again = join4(directory, "hook.again");
   await mkdir4(directory, { recursive: true });
   const held = await stat4(lock).catch(() => void 0);
-  if (held && Date.now() - held.mtimeMs > lockLifetime) await rm4(lock, { force: true });
+  if (held) {
+    const [owner, handling] = (await readFile4(lock, "utf8").catch(() => "")).split(" ");
+    if (Date.now() - held.mtimeMs > lockLifetime || owner && !running(Number(owner))) await rm4(lock, { force: true });
+    else if (handling === event) return;
+  }
   try {
-    await writeFile4(lock, String(process.pid), { flag: "wx" });
+    await writeFile4(lock, `${process.pid} ${event}`, { flag: "wx" });
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
     await writeFile4(again, "");
@@ -4517,7 +4589,7 @@ async function alone(directory, task) {
       await rm4(again, { force: true });
       await utimes(lock, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date());
       await task();
-    } while (await access3(again).then(
+    } while (await access4(again).then(
       () => true,
       () => false
     ));
@@ -4532,8 +4604,9 @@ async function newCollisions(event, cwd) {
   const toldPath = join4(directory, "told.json");
   const session = createHash4("sha256").update(String(event.session_id ?? "")).digest("hex").slice(0, 16);
   const found = [];
-  await alone(directory, async () => {
-    const { collisions, base } = await checkCollisions(work);
+  const id = createHash4("sha256").update(JSON.stringify(event)).digest("hex").slice(0, 16);
+  await alone(directory, id, async () => {
+    const { collisions, base } = await checkCollisions(work, { maxFetchAge: hookFetch });
     const told = await readFile4(toldPath, "utf8").then(
       (saved) => object2(JSON.parse(saved)),
       () => ({})
@@ -4577,13 +4650,21 @@ async function sessionStart(cwd, introduce) {
   };
 }
 async function agentHook(runtime, input, options = {}) {
+  try {
+    return await answer(runtime, input, options);
+  } catch (error) {
+    if (process.env.CLQN_VERBOSE) throw error;
+    return void 0;
+  }
+}
+async function answer(runtime, input, options) {
   if (process.env.CLQN_AGENT_PROFILE !== void 0) return void 0;
   const event = object2(JSON.parse(input));
   const cwd = typeof event.cwd === "string" ? event.cwd : options.cwd ?? process.cwd();
   const hookEventName = String(event.hook_event_name ?? "");
   if (hookEventName === "SessionStart") {
-    const answer = await sessionStart(cwd, options.introduce ?? false);
-    return answer && { answer };
+    const started = await sessionStart(cwd, options.introduce ?? false);
+    return started && { answer: started };
   }
   if (hookEventName === "PreToolUse") {
     const permissionDecisionReason = await stopEdit(event, cwd);
@@ -4598,7 +4679,7 @@ async function agentHook(runtime, input, options = {}) {
 
 // packages/cli/src/sharing.ts
 var chosenBuild = async (work) => work.textOnly ? false : work.build ?? await detectBuild(work.root);
-async function sharingTerms(work, build, hooks = true) {
+async function sharingTerms(work, name, build, options) {
   const url = redactOutput(await git(work.root, ["remote", "get-url", "origin"]));
   const slug2 = await localRepository(work.root).then(
     ({ repository }) => repository,
@@ -4608,11 +4689,25 @@ async function sharingTerms(work, build, hooks = true) {
     () => void 0
   );
   const readers = visibility === "PUBLIC" ? `${slug2} is PUBLIC, so anyone on the internet can read them` : `everyone who can read ${slug2 ?? url} can read them`;
+  const workers = options.plugin ? "" : ", except in clqn workers' task folders";
   return [
-    `Your unfinished changes to tracked files are uploaded to a hidden ref on origin; ${readers}. New files stay here until you git add them.`,
+    `Teammates see you as "${name}". Your unfinished changes to tracked files are uploaded to a hidden ref on origin; ${readers}. New files stay here until you git add them${workers}.`,
     build && `To find work that breaks together, "${build}" runs on teammates' unfinished code on this machine.`,
-    `${hooks ? "Claude Code and Codex get hooks in this clone that warn them. " : ""}Names of files being changed go to your team's agents and their model providers.`
+    `${options.hooks === false || options.plugin ? "" : "Claude Code and Codex get hooks in this clone that warn them. "}Your team's agents, and so their model providers, see the names of files being changed and lines that collide.`
   ].filter(Boolean).join("\n");
+}
+async function makeOffer(project, options = {}) {
+  const work = await workspace(project);
+  const name = options.name === void 0 ? await defaultName(work, options.fallbackName) : mateName(options.name);
+  if (!name) throw new Error("Choose the name teammates will see: clqn share on --name <name>");
+  const build = options.build ?? await chosenBuild(work);
+  return { project, options, work, name, build, terms: await sharingTerms(work, name, build, options) };
+}
+async function acceptOffer(offer, runtimes2) {
+  const { project, options, name, build, terms } = offer;
+  const now = await makeOffer(project, options);
+  if (now.terms !== terms) throw new Error("What would be shared has changed. Read the terms again before agreeing");
+  return enableSharing(now.work, { name, build, hooks: options.hooks !== false && !options.plugin, runtimes: runtimes2 });
 }
 var defaultName = async (work, fallback = "") => work.name || mateName(await git(work.root, ["config", "user.name"]).catch(() => "")) || mateName(fallback);
 async function enableSharing(current, options) {
@@ -4623,7 +4718,8 @@ async function enableSharing(current, options) {
   const prove = async () => {
     if (!build) return void 0;
     const base = await git(work.root, ["rev-parse", `refs/remotes/origin/${work.base}^{tree}`]);
-    return buildTree({ root: work.root, commonDir: work.commonDir, command: build }, base, controller.signal);
+    const target = { root: work.root, commonDir: work.commonDir, command: build, consent: consentPath(work) };
+    return buildTree(target, base, controller.signal);
   };
   const proof = prove();
   proof.catch(() => void 0);
@@ -4676,38 +4772,48 @@ ${indent(output ?? "")}`
   if (check.notes.length) lines2.push("", ...check.notes.map((note) => `Note: ${note}.`));
   return lines2.join("\n");
 }
-async function shareTerms(options, plugin) {
-  const current = await workspace(options.path);
-  const name = options.name === void 0 ? await defaultName(current) : mateName(options.name);
-  if (!name) throw new Error("Choose the name teammates will see: clqn share on --name <name>");
-  const build = options.build ?? await chosenBuild(current);
-  const hooks = !plugin && options.hooks !== false;
-  const terms = `Teammates see you as "${name}".
-${await sharingTerms(current, build, hooks)}`;
-  return { current, name, build, hooks, terms, code: createHash5("sha256").update(terms).digest("hex").slice(0, 8) };
+var agreementLifetime = 60 * 60 * 1e3;
+var agreementPath = (work) => join5(work.commonDir, "clqn-agreement.json");
+var digest = (terms) => createHash5("sha256").update(terms).digest("hex");
+async function printableAgreement(offer) {
+  const code = randomBytes2(4).toString("hex");
+  const agreement = JSON.stringify({ code, terms: digest(offer.terms), at: Date.now() });
+  await writeFile5(agreementPath(offer.work), agreement, { mode: 384 });
+  return code;
+}
+async function agreed(offer, code) {
+  const path2 = agreementPath(offer.work);
+  const saved = await readFile5(path2, "utf8").then(
+    (text2) => JSON.parse(text2),
+    () => void 0
+  );
+  if (!saved || saved.code !== code) return false;
+  await rm5(path2, { force: true });
+  return saved.terms === digest(offer.terms) && Date.now() - saved.at < agreementLifetime;
 }
 async function turnOn(options, plugin, output) {
-  const { current, name, build, hooks, terms, code } = await shareTerms(options, plugin);
-  if (options.agree !== code) {
+  const offer = await makeOffer(options.path, { ...options, plugin });
+  const { name, build, terms } = offer;
+  if (!options.agree || !await agreed(offer, options.agree)) {
     if (!process.stdin.isTTY || !process.stdout.isTTY)
       throw new Error(
         `Sharing is still off. Show these terms to the person whose work this is, and ask them first:
 ${terms}
-Only after they say yes, run the same command with --agree ${code}`
+Only after they say yes, run the same command with --agree ${await printableAgreement(offer)}`
       );
     const terminal = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = await terminal.question(
+    const answer2 = await terminal.question(
       `Share your unfinished work?
 ${terms}
 ${build ? "Use --no-build to skip building.\n" : ""}Continue? [y/N] `
     );
     terminal.close();
-    if (!/^y(es)?$/i.test(answer.trim())) {
+    if (!/^y(es)?$/i.test(answer2.trim())) {
       output({ sharing: false }, "Sharing stays off.");
       return;
     }
   }
-  const { work, notes, proof } = await enableSharing(current, { name, build, hooks });
+  const { work, notes, proof } = await acceptOffer(offer);
   const check = await checkCollisions(work);
   const built = await proof;
   if (!built) notes.push('Build check: off \xB7 set one with --build "<command>"');
@@ -4724,17 +4830,42 @@ ${notes.join("\n")}
 ${describeCheck(check)}`
   );
 }
-async function take2(who, options, output) {
-  const work = await workspace(".");
-  await fetchMates(work);
+async function pickMate(work, who, command2) {
   const found = await findMates(work, who);
   if (!found.length) throw new Error(`Nobody called ${who} is sharing unfinished work. Run clqn check to see who is`);
   if (found.length > 1)
     throw new Error(
       `${who} has several. Choose one:
-${found.map((mate2) => `  clqn take ${mate2.name}/${mate2.id}  ${mate2.label}, ${ago(mate2.updatedAt)}`).join("\n")}`
+${found.map((mate) => `  clqn ${command2} ${mate.name}/${mate.id}  ${mate.label}, ${ago(mate.updatedAt)}`).join("\n")}`
     );
-  const [mate] = found;
+  return found[0];
+}
+async function showDiff(who, options, output) {
+  const work = await sharingWorkspace(".");
+  if (!work) throw new Error("This clone is not sharing unfinished work yet. Turn it on with clqn share on");
+  const { files: mine } = await checkCollisions({ ...work, build: void 0 }, { maxFetchAge: 1e4 });
+  const mate = await pickMate(work, who, "diff");
+  const range = `refs/remotes/origin/${work.base}...${mate.commit}`;
+  const theirs = await gitFields(work.root, ["diff", "--name-only", "--no-renames", "-z", range]);
+  const files2 = options.all ? theirs : theirs.filter((file) => mine.includes(file));
+  const diff = files2.length ? await git(work.root, [
+    "--literal-pathspecs",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    range,
+    ...options.all ? [] : ["--", ...files2]
+  ]) : "";
+  output(
+    { name: mate.name, label: mate.label, files: files2, diff },
+    diff || `You and ${mateLabel(mate)} are not changing the same files. Add --all to see everything they changed.`
+  );
+}
+async function take2(who, options, output) {
+  const work = await workspace(".");
+  await fetchMates(work);
+  const mate = await pickMate(work, who, "take");
   const main = dirname5(work.commonDir);
   const path2 = await unusedPath(options.path ?? join5(dirname5(main), `${basename4(main)}-${mate.name}`));
   if (inside(path2, await realpath5(work.root))) throw new Error("Choose a folder outside this checkout");
@@ -4782,7 +4913,9 @@ function addCollisionCommands(program3, output, plugin = false) {
     return plugin ? command2 : command2.option("--no-hooks", "do not add warnings to Claude Code and Codex in this clone");
   };
   choices(share2.command("terms")).description("Show what turning sharing on would upload and run, without changing anything").action(async (options) => {
-    const { name, build, terms, code } = await shareTerms(options, plugin);
+    const offer = await makeOffer(options.path, { ...options, plugin });
+    const { name, build, terms } = offer;
+    const code = await printableAgreement(offer);
     output({ name, build: build || null, terms, code }, `${terms}
 To agree: clqn share on --agree ${code}`);
   });
@@ -4795,6 +4928,7 @@ To agree: clqn share on --agree ${code}`);
       ["Stopped sharing and removed your unfinished work from origin.", ...notes].join("\n")
     );
   });
+  program3.command("diff <teammate>").description("Show a teammate\u2019s unfinished changes to the files you are both changing").option("--all", "show all of their changes").action((who, options) => showDiff(who, options, output));
   program3.command("take <teammate>").description("Open a teammate\u2019s unfinished work in a new worktree").option("--path <directory>", "new folder (defaults to one beside this clone)").action((who, options) => take2(who, options, output));
   program3.command("hook <agent>", { hidden: true }).description("Answer a coding agent\u2019s hook event").option("--introduce", "mention clqn once in a repository where it is off").action(async (agent, options) => {
     if (!runtimes.includes(agent)) throw new Error("Use claude or codex");

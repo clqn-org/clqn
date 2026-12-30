@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, symlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { agentHook, setAgentHooks } from '../src/agent-hooks.js';
@@ -71,6 +72,38 @@ test('each agent session hears about a collision once, and again if it returns',
   assert.equal(both.filter(Boolean).length, 1, 'simultaneous edits report once');
   assert.equal(await agentHook('claude', JSON.stringify({ cwd: f.seed })), undefined, 'a clone that is not sharing');
   assert.equal(await agentHook('codex', JSON.stringify({ cwd: f.root })), undefined, 'a folder without Git');
+});
+
+test('an event that reaches clqn twice is checked once, and an ended hook blocks nothing', async (t) => {
+  const f = await sharedRepository(t);
+  const alice = await f.person('alice');
+  const bob = await f.person('bob');
+  await f.write(alice.root, { 'shared.txt': 'one\nALICE\nthree\n' });
+  await checkCollisions(alice);
+  await f.write(bob.root, { 'shared.txt': 'one\nBOB\nthree\n' });
+  const event = (id: string) => ({ session_id: 's', cwd: bob.root, hook_event_name: 'PostToolUse', tool_use_id: id });
+  const hook = (id: string) => agentHook('claude', JSON.stringify(event(id)));
+  const state = join(bob.gitDir, 'clqn');
+  const id = createHash('sha256')
+    .update(JSON.stringify(event('one')))
+    .digest('hex')
+    .slice(0, 16);
+  await f.write(state, { 'hook.lock': `${process.pid} ${id}` });
+  assert.equal(await hook('one'), undefined);
+  assert.equal(await exists(join(state, 'hook.again')), false, 'the plugin and the app both hearing it is one edit');
+  assert.equal(await hook('two'), undefined);
+  assert.equal(await exists(join(state, 'hook.again')), true, 'another edit is looked at afterwards');
+  await f.write(state, { 'hook.lock': `999999999 ${id}` });
+  assert.match((await hook('one'))?.wake ?? '', /alice/);
+});
+
+test('a problem in clqn never fails an agent’s edit', async (t) => {
+  const f = await sharedRepository(t);
+  const bob = await f.person('bob');
+  await rm(join(bob.root, '.git', 'refs'), { recursive: true });
+  for (const hook_event_name of ['SessionStart', 'PreToolUse', 'PostToolUse'])
+    assert.equal(await agentHook('claude', JSON.stringify({ hook_event_name, cwd: bob.root })), undefined);
+  assert.equal(await agentHook('claude', 'not json'), undefined);
 });
 
 const collision = (file: string): Collision => ({

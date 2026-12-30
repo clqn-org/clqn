@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { type Mate, mateLabel, readLatest, sharingWorkspace, type Workspace } from './collisions.js';
 import { git, gitResult } from './git.js';
@@ -22,41 +22,65 @@ export interface ProposedEdit {
 
 function replace(content: string, from: string, to: string, all = false) {
   if (!from || !content.includes(from)) return undefined;
-  return all ? content.replaceAll(from, () => to) : content.replace(from, () => to);
+  if (all) return content.replaceAll(from, () => to);
+  // The agent has to say which one it means, so this edit will not be made.
+  return content.indexOf(from) === content.lastIndexOf(from) ? content.replace(from, () => to) : undefined;
 }
 
-// Codex describes edits as one patch over several files. Its hunks carry context lines instead of line numbers.
+interface Hunk {
+  // Codex names a line above the change, such as a function, instead of a line number.
+  anchor: string;
+  from: string[];
+  to: string[];
+  atEnd?: boolean;
+}
+
+function applyHunks(content: string, hunks: Hunk[]): string | undefined {
+  const lines = content.replace(/\n$/, '').split('\n');
+  let position = 0;
+  for (const { anchor, from, to, atEnd } of hunks) {
+    if (anchor) {
+      const found = lines.findIndex((line, index) => index >= position && line.trim() === anchor);
+      if (found < 0) return undefined;
+      position = found + 1;
+    }
+    if (!from.length && !to.length) continue;
+    // Without any existing line, the place is a guess.
+    if (!from.length) return undefined;
+    const at = lines.findIndex(
+      (_, index) =>
+        index >= position &&
+        (!atEnd || index + from.length === lines.length) &&
+        from.every((line, offset) => lines[index + offset] === line),
+    );
+    if (at < 0) return undefined;
+    lines.splice(at, from.length, ...to);
+    position = at + to.length;
+  }
+  return lines.map((line) => `${line}\n`).join('');
+}
+
+// Codex describes edits as one patch over several files. Deleted and moved files are left to the check after the edit.
 export function patchEdits(patch: string): ProposedEdit[] {
   const sections = unix(patch).split(/^\*\*\* (?=(?:Add|Update|Delete) File: |End Patch)/m);
   return sections.flatMap((section): ProposedEdit[] => {
     const header = section.match(/^(Add|Update) File: (.+)\n/);
-    if (!header) return [];
+    if (!header || /^\*\*\* Move to: /m.test(section)) return [];
     const body = section.slice(header[0].length).replace(/\n$/, '').split('\n');
     if (header[1] === 'Add') {
       const added = body.filter((line) => line.startsWith('+')).map((line) => `${line.slice(1)}\n`);
       return [{ path: header[2]!, apply: () => added.join('') }];
     }
-    const hunks: { from: string[]; to: string[] }[] = [{ from: [], to: [] }];
+    const hunks: Hunk[] = [{ anchor: '', from: [], to: [] }];
     for (const line of body) {
-      if (line.startsWith('@@')) hunks.push({ from: [], to: [] });
-      if (/^(@@|\*\*\* )/.test(line)) continue;
+      if (line.startsWith('@@')) hunks.push({ anchor: line.slice(2).trim(), from: [], to: [] });
       const hunk = hunks.at(-1)!;
+      if (line === '*** End of File') hunk.atEnd = true;
+      if (/^(@@|\*\*\* )/.test(line)) continue;
       if (!line.startsWith('+')) hunk.from.push(line.slice(1));
       if (!line.startsWith('-')) hunk.to.push(line.slice(1));
     }
-    return [
-      {
-        path: header[2]!,
-        apply: (content) =>
-          hunks
-            .filter(({ from, to }) => from.length || to.length)
-            .reduce<string | undefined>(
-              (current, { from, to }) =>
-                current === undefined ? undefined : replace(current, from.join('\n'), to.join('\n')),
-              content,
-            ),
-      },
-    ];
+    return [{ path: header[2]!, apply: (content) => (content === undefined ? undefined : applyHunks(content, hunks)) }];
   });
 }
 
@@ -102,7 +126,7 @@ async function conflicts(work: Workspace, ours: string, base: string, theirs: st
     await Promise.all(
       Object.entries({ ours, base, theirs }).map(([name, body]) => writeFile(join(directory, name), body)),
     );
-    const codes = Array.from({ length: 127 }, (_, index) => index + 1);
+    const codes = [...Array.from({ length: 127 }, (_, index) => index + 1), 255];
     const { code } = await gitResult(
       directory,
       ['merge-file', '--stdout', '--quiet', 'ours', 'base', 'theirs'],
@@ -111,7 +135,8 @@ async function conflicts(work: Workspace, ours: string, base: string, theirs: st
         allow: codes,
       },
     );
-    return code;
+    // Git reports 255 for files it cannot merge as text.
+    return code === 255 ? 0 : code;
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -164,7 +189,10 @@ export async function stopEdit(event: Json, cwd: string): Promise<string | undef
       .join('/');
     const mates = latest.mates.filter(({ files }) => files.includes(file));
     if (!mates.length) continue;
-    const current = await readFile(absolute, 'utf8').then(unix, () => undefined);
+    // Only an ordinary file in this checkout is read. A link could lead anywhere, and a huge file would hold the agent up.
+    const found = await lstat(absolute).catch(() => undefined);
+    if (found && (!found.isFile() || found.size > largestFile)) continue;
+    const current = found && unix(await readFile(absolute, 'utf8'));
     const next = edit.apply(current);
     if (next === undefined || next.length > largestFile) continue;
     for (const mate of mates) {

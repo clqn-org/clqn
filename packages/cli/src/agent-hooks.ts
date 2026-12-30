@@ -19,6 +19,7 @@ import {
   collisionKeys,
   collisionWarning,
   readLatest,
+  running,
   sharingWorkspace,
   unfinishedNote,
   unfinishedWork,
@@ -41,7 +42,7 @@ export type Handler = Json & { type: 'command'; command: string };
 
 // What each agent runs, and when. Shared by personal settings files and the plugins, which start clqn differently.
 export function hookGroups(runtime: Runtime, handler: Handler) {
-  const edits = 'Edit|Write|MultiEdit|NotebookEdit';
+  const edits = 'Edit|Write|MultiEdit';
   // These hold the agent up, so they only read what an earlier check found.
   const quick = { ...handler, timeout: 15 };
   // These compare, fetch, and build beside the agent. Claude Code also wakes an idle session, so a collision in the
@@ -51,7 +52,7 @@ export function hookGroups(runtime: Runtime, handler: Handler) {
     SessionStart: [{ hooks: [quick] }],
     UserPromptSubmit: [{ hooks: [background] }],
     PreToolUse: [{ matcher: edits, hooks: [quick] }],
-    PostToolUse: [{ matcher: edits, hooks: [background] }],
+    PostToolUse: [{ matcher: `${edits}|NotebookEdit`, hooks: [background] }],
   };
 }
 
@@ -149,16 +150,24 @@ async function ignore(work: Workspace, root: string, file: string) {
 }
 
 const lockLifetime = 15 * 60 * 1000;
+// Checks this close together reuse one fetch, for example when the plugin and the terminal app both added hooks.
+const hookFetch = 10_000;
 
 // One check at a time per worktree. Edits made meanwhile ask the running one to look again.
-async function alone(directory: string, task: () => Promise<void>) {
+async function alone(directory: string, event: string, task: () => Promise<void>) {
   const lock = join(directory, 'hook.lock');
   const again = join(directory, 'hook.again');
   await mkdir(directory, { recursive: true });
   const held = await stat(lock).catch(() => undefined);
-  if (held && Date.now() - held.mtimeMs > lockLifetime) await rm(lock, { force: true });
+  if (held) {
+    const [owner, handling] = (await readFile(lock, 'utf8').catch(() => '')).split(' ');
+    // Agents end hooks along with a session, so a lock can outlive its owner.
+    if (Date.now() - held.mtimeMs > lockLifetime || (owner && !running(Number(owner)))) await rm(lock, { force: true });
+    // The same event reached clqn twice.
+    else if (handling === event) return;
+  }
   try {
-    await writeFile(lock, String(process.pid), { flag: 'wx' });
+    await writeFile(lock, `${process.pid} ${event}`, { flag: 'wx' });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     await writeFile(again, '');
@@ -194,8 +203,9 @@ async function newCollisions(event: Json, cwd: string): Promise<string | undefin
     .slice(0, 16);
   // Edits made during a check can turn up more, so one run can have several.
   const found: string[] = [];
-  await alone(directory, async () => {
-    const { collisions, base } = await checkCollisions(work);
+  const id = createHash('sha256').update(JSON.stringify(event)).digest('hex').slice(0, 16);
+  await alone(directory, id, async () => {
+    const { collisions, base } = await checkCollisions(work, { maxFetchAge: hookFetch });
     const told = await readFile(toldPath, 'utf8').then(
       (saved) => object(JSON.parse(saved)) as Told,
       () => ({}) as Told,
@@ -251,11 +261,24 @@ export interface HookReply {
   wake?: string;
 }
 
-// Handles one event from an agent.
+// Handles one event from an agent. A problem in clqn never holds an agent up or fails its edit.
 export async function agentHook(
   runtime: Runtime,
   input: string,
   options: { cwd?: string; introduce?: boolean } = {},
+): Promise<HookReply | undefined> {
+  try {
+    return await answer(runtime, input, options);
+  } catch (error) {
+    if (process.env.CLQN_VERBOSE) throw error;
+    return undefined;
+  }
+}
+
+async function answer(
+  runtime: Runtime,
+  input: string,
+  options: { cwd?: string; introduce?: boolean },
 ): Promise<HookReply | undefined> {
   // clqn's own workers hear about collisions from the chat that runs them.
   if (process.env.CLQN_AGENT_PROFILE !== undefined) return undefined;
@@ -263,8 +286,8 @@ export async function agentHook(
   const cwd = typeof event.cwd === 'string' ? event.cwd : (options.cwd ?? process.cwd());
   const hookEventName = String(event.hook_event_name ?? '');
   if (hookEventName === 'SessionStart') {
-    const answer = await sessionStart(cwd, options.introduce ?? false);
-    return answer && { answer };
+    const started = await sessionStart(cwd, options.introduce ?? false);
+    return started && { answer: started };
   }
   if (hookEventName === 'PreToolUse') {
     const permissionDecisionReason = await stopEdit(event, cwd);
