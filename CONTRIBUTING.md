@@ -48,6 +48,8 @@ Choose **Create a clan**. For GitHub sign-in and invitations, [enable device flo
 
 Business logic and authorization belong in the API. Keep the CLI and MCP adapter thin. Every command should support `--json`.
 
+The plugin in `plugins/clqn` is generated from `packages/cli/src/plugin.ts`. Run `npm run package:plugin` and commit the result after changing collision code or its dependencies. Try it with `claude --plugin-dir plugins/clqn`.
+
 ## Run the checks
 
 ```sh

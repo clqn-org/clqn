@@ -11,21 +11,15 @@ This works in any Git clone with an `origin` remote. It needs Git 2.38 or newer.
 
 ## Turn it on
 
-Sharing is off until you turn it on in a clone. The first time you open chat there, clqn offers it once. You can change your answer any time with **Collisions** in settings (**Ctrl+S**).
+It is off until you turn it on in a clone, and every teammate who wants to take part does so in their own. There are three ways, and they share the same settings:
 
-Without chat, every teammate who wants to take part runs:
+- **Plugin for Claude Code or Codex.** [Install it](../README.md#use-the-plugin), then ask your agent to set up clqn. It works on its own.
+- **clqn chat.** The first time you open chat in a clone, clqn offers it once. You can change your answer any time with **Collisions** in settings (**Ctrl+S**).
+- **Terminal.** Run `clqn share on`. This also adds warnings to Claude Code and Codex in this clone.
 
-```sh
-clqn share on
-```
+Each one first shows what would be shared and asks. An agent cannot skip that: turning it on takes a code that clqn prints only together with the terms. clqn then finds a build check, such as `npm run typecheck`, and tries it on a clean copy of the project.
 
-clqn asks first, because this uploads your unfinished changes and builds teammates' code on your machine. It then:
-
-- picks the name teammates see (your Git user name, or `--name <name>`)
-- finds a build check, such as `npm run typecheck`, and tries it on a clean copy of the project
-- adds warnings to Claude Code and Codex for this clone
-
-Codex runs new hooks only after you trust them: open `/hooks` in Codex once. In Claude Code, start a new session.
+Codex runs new hooks only after you trust them: open `/hooks` in the CLI, or **Settings > Hooks** in the ChatGPT desktop app. In Claude Code, start a new session. Hooks run on your computer, so cloud sessions are not covered.
 
 ## See where you stand
 
@@ -51,7 +45,9 @@ Add `--json` for scripts. You rarely need this command, because the same informa
 | --- | --- | --- |
 | clqn's orchestrator | When it plans a task | It sees which files are being changed and by whom. It tells the worker to steer around them, or asks you whether to wait |
 | clqn workers | When a task starts | The worker is told which files to leave alone unless the task needs them |
-| Claude Code and Codex | After you send a prompt, and after each file edit | A background hook tells the agent about new collisions. Claude Code also wakes up if it has just finished |
+| Claude Code and Codex | When a session starts | The agent is told which files other people are changing |
+| Claude Code and Codex | Before each file edit | clqn tries the edit as a merge. If it would add a conflict, the agent is stopped once and shown the teammate's lines. It can work around them, or make the edit again and it goes through |
+| Claude Code and Codex | After you send a prompt, and after each file edit | A background hook compares and builds, and tells the agent about new collisions. Claude Code also wakes up if it has just finished |
 | clqn workers | Every minute, and before a worker finishes | The worker is told in its running session, so it can adjust before its pull request opens |
 | clqn chat | Every minute while chat is open | The sidebar lists who is changing what, and the status line shows collisions with your checkout and your workers |
 | Pull requests in chat | While the pull request screen (**Ctrl+L**) is open | The selected pull request lists the open pull requests and unfinished work it conflicts with, or breaks the build with |
@@ -115,6 +111,7 @@ This stops sharing, removes your snapshots from `origin`, and removes the agent 
 
 - Each check compares your work with the default branch and the eight most recently updated snapshots, one at a time. It does not test everyone's work together. The planner sees only what the orchestrator's host can see, so the host's clone must share too.
 - Work is compared at most a minute or so after it changes. Two people editing at the same moment both find out on their next check.
+- The check before an edit uses what the last background check fetched, so it can miss changes from the last few seconds. It adds up to a second to an edit in a file a teammate is changing, and a fraction of that elsewhere.
 - Build checks are only as good as the command. A type check finds a changed function signature, but not a change in behavior.
 - While a merge or rebase has conflicts, your work is not compared.
 - `origin` must push to the repository it fetches from. If you push to a fork, clqn does not share your work.

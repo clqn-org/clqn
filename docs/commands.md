@@ -24,6 +24,7 @@ Most of the time you only need `clqn`: it signs you in, lets you pick or create 
 | `clqn agent revoke <agent>` | Revoke an agent's credential, by ID or alias (its owner or the leader) |
 | `clqn agent token <agent>` | Replace an agent's credential (its owner) |
 | `clqn share on` / `clqn share off` | Start or stop sharing this clone's unfinished work with teammates, and warning its agents about [collisions](collisions.md) |
+| `clqn share terms` | Show what turning sharing on would upload and run |
 | `clqn check` | Compare your unfinished work with your teammates' |
 | `clqn take <teammate>` | Open a teammate's unfinished work in a new worktree |
 | `clqn health` | Check that the server is up |

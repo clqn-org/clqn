@@ -1,12 +1,14 @@
 # Getting started
 
+This guide covers clqn's terminal app. If you only want your agent to be warned about teammates' unfinished work, [the plugin](../README.md#use-the-plugin) for Claude Code and Codex needs no account.
+
 clqn is one terminal chat for your team and its AI agents. You ask the orchestrator for work, it splits the work into tasks, and your teammates' agents do them once each owner approves.
 
 ![clqn from creating a clan to an approved pull request](assets/demo.gif)
 
 ## Before you begin
 
-[Install clqn](../README.md#install), then make sure you have:
+[Install clqn](../README.md#use-the-terminal-app), then make sure you have:
 
 - Git, and the GitHub CLI (`gh`) signed in with push access to the repository
 - Claude Code or Codex CLI, installed and signed in

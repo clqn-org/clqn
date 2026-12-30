@@ -17,17 +17,41 @@
 
 ## Why clqn?
 
-Coding agents are good at working for one person. When several people each run several agents on one repository, their work collides, and nobody finds out until it is time to merge. `clqn` is a lightweight terminal app that shows a team and its agents what everyone is changing, before anyone commits.
+Coding agents are good at working for one person. When several people each run several agents on one repository, their work collides, and nobody finds out until it is time to merge. clqn shows a team's agents what everyone is changing, before anyone commits.
 
-- **Before work starts,** agents are told which files other people are already changing.
-- **While they work,** Claude Code, Codex, and clqn's own workers are warned when their unfinished work conflicts with someone else's.
-- **Before you merge,** each pull request shows which other open work it cannot be merged with.
-- **One chat.** The orchestrator routes each prompt so independent tasks can progress in parallel.
-- **Your machine, your call.** Agents run on their owners' compute and only with their approval.
-- **Limits you set.** Cap your tokens, how many agents run at once, and which models they use.
-- **No plumbing.** Tasks, branches, and worktrees are handled for you. Your `main` is automatically synced.
+- **Before an edit,** your agent is stopped once if it is about to conflict with a teammate's unfinished lines, and sees them.
+- **While you work,** it is warned when your changes conflict with someone else's, or build alone but not together.
+- **No server and no account.** It works through the Git remote you already have. It is off in every repository until you turn it on.
 
-## Install
+Use it whichever way suits you. Both share the same settings, so a team can mix them.
+
+| | Plugin | Terminal app |
+| --- | --- | --- |
+| **What it is** | clqn inside Claude Code or Codex | A shared chat where your team hands tasks to everyone's agents |
+| **Good for** | Keeping the way you work now | Planning, running, and merging work together |
+| **Collision warnings** | Yes | Yes, also in planning and before each merge |
+| **Needs** | Git 2.38+ and Node.js 22.12+ | The same, plus GitHub and its CLI, and a clan |
+
+## Use the plugin
+
+**Claude Code**, in the terminal, the desktop app, and VS Code:
+
+```sh
+claude plugin install clqn --marketplace clqn-org/clqn
+```
+
+**Codex**, in the CLI and the ChatGPT desktop app. Then open `/hooks` in the CLI, or **Settings > Hooks** in the app, and trust clqn's hooks:
+
+```sh
+codex plugin marketplace add clqn-org/clqn
+codex plugin add clqn@clqn
+```
+
+Start a new session in your repository and ask your agent to **set up clqn**. It shows what would be shared and asks before turning anything on. Each teammate does the same in their own clone.
+
+After that there is nothing to run. You can also ask things like "does my work collide with anyone's?" or "pick up Ben's unfinished work". [How it works, and what is shared](docs/collisions.md)
+
+## Use the terminal app
 
 ```sh
 npm install -g clqn-cli
@@ -42,7 +66,12 @@ brew install clqn-org/clqn/clqn
 
 You'll need Node.js 22.12+, Git, the GitHub CLI (`gh`), and [Claude Code](https://claude.com/claude-code) or [Codex CLI](https://github.com/openai/codex).
 
-## Start a clan
+- **One chat.** The orchestrator routes each prompt so independent tasks can progress in parallel, and steers around files people are already changing.
+- **Your machine, your call.** Agents run on their owners' compute and only with their approval.
+- **Limits you set.** Cap your tokens, how many agents run at once, and which models they use.
+- **No plumbing.** Tasks, branches, and worktrees are handled for you. Your `main` is automatically synced.
+
+### Start a clan
 
 In your project's GitHub clone, run:
 
@@ -52,7 +81,7 @@ clqn
 
 Sign in with GitHub, choose **Create a clan**, and say yes to linking the repository (this needs admin access to the repo). Then choose **Start session** to open the chat.
 
-## Invite teammates
+### Invite teammates
 
 Press <kbd>Ctrl</kbd>+<kbd>S</kbd> to open settings and type teammate email in **Invite**. Or, from another terminal:
 
@@ -62,7 +91,7 @@ clqn invite teammate@example.com
 
 Teammates run `clqn` in their own clone, sign in with the invited GitHub account, choose **View clan invites**, then **Join session**.
 
-## Work
+### Work
 
 <img src="docs/assets/demo.gif" width="1052" alt="Starting clqn: create a clan and start the session. In the chat, a member asks for rate limiting, the orchestrator splits it into two tasks, the member approves one, two workers run, and the result arrives as a pull request the leader approves">
 
@@ -72,9 +101,9 @@ Press <kbd>Ctrl</kbd>+<kbd>S</kbd> for settings and <kbd>Ctrl</kbd>+<kbd>G</kbd>
 
 Members can [connect worker models](docs/chat.md#connect-worker-models) from DeepSeek, Kimi, Grok, and other direct providers, or use Gemini through OpenRouter. Workers run on the member’s machine after approval in chat.
 
-## Catch collisions early
+### Catch collisions early
 
-The first time you open chat in a clone, clqn offers to turn this on. You can change it later with **Collisions** in settings. It also works without a clan or an account:
+The first time you open chat in a clone, clqn offers to turn on collision warnings. You can change that later with **Collisions** in settings. The same commands work without a clan:
 
 ```sh
 clqn share on         # once per clone, by each teammate

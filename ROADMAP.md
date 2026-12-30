@@ -40,6 +40,7 @@ Each member sets their own:
 - GitHub repository linking during chat setup. Signed push webhooks and a slow fallback keep clean default-branch checkouts current while chat is open
 - Worker branches and PRs are published to the linked repository. Clan-leader approval and passing GitHub checks gate merges, and the clan can follow the PR from chat
 - Collision warnings: clones that run `clqn share on` compare unfinished work through hidden refs on `origin`, build it together, and warn Claude Code, Codex, and clqn's workers. Chat offers it once per clone, planners and workers steer around files being changed, and the pull request screen shows what each request collides with. `clqn check` and `clqn take` need no account
+- Plugin for Claude Code and Codex: collision warnings without the terminal app, an account, or a server. Edits that would conflict are stopped once before they are written
 - The API runs on Google Cloud (Cloud Run + PostgreSQL)
 - Choose your agents: settings (Ctrl+S) list the agent CLIs on your machine (Claude Code, Codex), each on or off. Each one that's on is a worker the orchestrator can pick
 - User-focused README with a demo GIF, and docs and website matched to the current chat keys and settings
@@ -51,6 +52,7 @@ Each member sets their own:
 - **Reserve task branches on the server.** Any task can claim a `clqn/task-*` branch, which then breaks that chat task's publishing with a server error.
 - **Decide how direct GitHub merges count.** A PR merged outside clqn completes its task without leader approval or the check gate.
 - **Clean up stuck workers.** Stopping sends SIGTERM only, and a task claimed by a chat that crashed stays claimed.
+- **Submit the plugin to Claude's directory.** Codex's public directory does not accept plugins with hooks, so Codex installs from this repository.
 - **Share collisions with the whole clan.** Each member's chat works out its own. Posting them once in the shared chat would let teammates settle them there.
 
 ## Later
