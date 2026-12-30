@@ -52,7 +52,7 @@ To pick the work up again, ask in chat, for example "continue the login fix" or 
 
 ## Review pull requests
 
-When a worker finishes code changes, clqn commits them on the task's own branch, pushes, opens a pull request, and posts the link in chat. Press **Ctrl+L** to see pull requests. The clan leader reviews the PR on GitHub, then presses **Y** to approve the merge or **N** to decline. clqn squash-merges once the GitHub checks pass. See the [repository workflow](repositories.md).
+When a worker finishes code changes, clqn commits them on the task's own branch, pushes, opens a pull request, and posts the link in chat. Press **Ctrl+L** to see pull requests. The clan leader reviews the PR on GitHub, then presses **Y** to approve the merge or **N** to decline. clqn squash-merges once the GitHub checks pass. The screen also lists other open work that the pull request [collides with](collisions.md), which GitHub's own checks do not show. See the [repository workflow](repositories.md).
 
 ## Keys
 
@@ -89,6 +89,7 @@ Press **Ctrl+S**. Move with **↑ ↓** (or **Tab**), change a value with **← 
 | Agents | Which installed agent CLIs (Claude Code, Codex) the orchestrator can use |
 | Worker models | Comma-separated `source:model` IDs for configured workers on this device. Blank turns those workers off |
 | Backup hosting | Nominated [backup hosts](#set-up-backup-hosts) only. **On** lets this device host the orchestrator when the leader is offline |
+| Collisions | Whether this clone shares its unfinished work and is warned about [collisions](collisions.md). Press **Enter** to switch. Turning it on uploads your unfinished changes to a hidden ref on `origin` and builds teammates' code on this machine |
 | Invite | Leaders only. Type a teammate's email and press **Enter** to invite them. Invitations expire after seven days |
 | Sign out | Revoke this computer's sign-in |
 

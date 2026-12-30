@@ -1,6 +1,6 @@
 # Collision warnings
 
-When several people run agents on one repository, the trouble usually shows up at merge time. clqn can compare everyone's unfinished work while it is still being written, and tell the agents involved.
+When several people run agents on one repository, the trouble usually shows up at merge time. clqn can compare everyone's unfinished work while it is still being written, and use it at each step: when work is planned, while it is written, and before it is merged.
 
 It finds two kinds of collision:
 
@@ -11,7 +11,9 @@ This works in any Git clone with an `origin` remote. It needs Git 2.38 or newer.
 
 ## Turn it on
 
-Sharing is off until you turn it on in a clone. Every teammate who wants to take part runs:
+Sharing is off until you turn it on in a clone. The first time you open chat there, clqn offers it once. You can change your answer any time with **Collisions** in settings (**Ctrl+S**).
+
+Without chat, every teammate who wants to take part runs:
 
 ```sh
 clqn share on
@@ -43,15 +45,20 @@ cam (docs): 1 file, 2h ago
   Merges cleanly
 ```
 
-Add `--json` for scripts. You rarely need this command, because the same check runs on its own:
+Add `--json` for scripts. You rarely need this command, because the same information is used on its own:
 
 | Where | When | What happens |
 | --- | --- | --- |
+| clqn's orchestrator | When it plans a task | It sees which files are being changed and by whom. It tells the worker to steer around them, or asks you whether to wait |
+| clqn workers | When a task starts | The worker is told which files to leave alone unless the task needs them |
 | Claude Code and Codex | After you send a prompt, and after each file edit | A background hook tells the agent about new collisions. Claude Code also wakes up if it has just finished |
 | clqn workers | Every minute, and before a worker finishes | The worker is told in its running session, so it can adjust before its pull request opens |
-| clqn chat | Every minute while chat is open | The status line shows collisions with your checkout and your workers |
+| clqn chat | Every minute while chat is open | The sidebar lists who is changing what, and the status line shows collisions with your checkout and your workers |
+| Pull requests in chat | While the pull request screen (**Ctrl+L**) is open | The selected pull request lists the open pull requests and unfinished work it conflicts with, or breaks the build with |
 
 An agent hears about each collision once, and again only if it goes away and comes back. Agents are told to adjust their own side if it fits the task, and otherwise to say so. They are never told to edit a teammate's work.
+
+The pull request screen compares pull requests as text even when sharing is off, because they are already on GitHub. It builds them together only when sharing is on.
 
 ## Pick up a teammate's work
 
@@ -70,6 +77,8 @@ clqn never commits, stashes, or changes files in your checkout. It writes a snap
 - **Never included:** ignored files, and the history of commits you have not pushed. Only the final files are uploaded.
 
 **Anyone who can read the repository can read the snapshots. In a public repository, that is everyone.** If you paste a secret into a tracked file, treat it as leaked, as you would after a push. Snapshots may stay in the host's storage after the ref is removed.
+
+In chat, the names, branch or task titles, and file names of unfinished work are also given to the orchestrator and to workers, so they reach those agents' model providers. File contents are not.
 
 Names are not verified. Anyone who can push to the repository can share work under any name.
 
@@ -104,7 +113,7 @@ This stops sharing, removes your snapshots from `origin`, and removes the agent 
 
 ## Limits
 
-- Each check compares your work with the default branch and the eight most recently updated snapshots, one at a time. It does not test everyone's work together.
+- Each check compares your work with the default branch and the eight most recently updated snapshots, one at a time. It does not test everyone's work together. The planner sees only what the orchestrator's host can see, so the host's clone must share too.
 - Work is compared at most a minute or so after it changes. Two people editing at the same moment both find out on their next check.
 - Build checks are only as good as the command. A type check finds a changed function signature, but not a change in behavior.
 - While a merge or rebase has conflicts, your work is not compared.

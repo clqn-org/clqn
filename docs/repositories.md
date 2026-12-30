@@ -28,7 +28,7 @@ After you fix a skipped update, reopen chat or wait for the next push or fallbac
 
 ## Before the pull request
 
-In clones that turned on [collision warnings](collisions.md), clqn compares each worker's unfinished work with everyone else's and tells the worker about conflicts before its pull request opens.
+In clones that turned on [collision warnings](collisions.md), clqn tells planners and workers which files other people are changing, compares each worker's unfinished work with everyone else's, and tells the worker about conflicts before its pull request opens.
 
 ## How merges are recorded
 

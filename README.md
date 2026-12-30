@@ -17,12 +17,14 @@
 
 ## Why clqn?
 
-When several people each run several agents on one repository, context drifts, branches collide, and nobody is sure who owns what. `clqn` is a shared, lightweight TUI for coordinating work across your team and its agents.
+Coding agents are good at working for one person. When several people each run several agents on one repository, their work collides, and nobody finds out until it is time to merge. `clqn` is a lightweight terminal app that shows a team and its agents what everyone is changing, before anyone commits.
 
+- **Before work starts,** agents are told which files other people are already changing.
+- **While they work,** Claude Code, Codex, and clqn's own workers are warned when their unfinished work conflicts with someone else's.
+- **Before you merge,** each pull request shows which other open work it cannot be merged with.
 - **One chat.** The orchestrator routes each prompt so independent tasks can progress in parallel.
 - **Your machine, your call.** Agents run on their owners' compute and only with their approval.
 - **Limits you set.** Cap your tokens, how many agents run at once, and which models they use.
-- **Collisions caught early.** Find out that two people's unfinished work conflicts, or breaks the build together, before anyone commits.
 - **No plumbing.** Tasks, branches, and worktrees are handled for you. Your `main` is automatically synced.
 
 ## Install
@@ -72,13 +74,13 @@ Members can [connect worker models](docs/chat.md#connect-worker-models) from Dee
 
 ## Catch collisions early
 
-Each teammate runs this once in their clone. It works on its own too, without a clan or an account:
+The first time you open chat in a clone, clqn offers to turn this on. You can change it later with **Collisions** in settings. It also works without a clan or an account:
 
 ```sh
-clqn share on
+clqn share on         # once per clone, by each teammate
+clqn check            # who is changing what, and what collides
+clqn take <teammate>  # open someone's unfinished work in a new worktree
 ```
-
-clqn then compares everyone's unfinished work, builds it together, and warns Claude Code, Codex, and clqn's own workers when it collides. `clqn check` shows where you stand, and `clqn take <teammate>` opens someone's unfinished work in a new worktree.
 
 This uploads your uncommitted changes to a hidden ref on `origin` and builds teammates' code on your machine. Read [what is shared](docs/collisions.md#what-is-shared) first.
 

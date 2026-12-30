@@ -4,7 +4,9 @@
 
 ## Unreleased
 
-- Find out that unfinished work collides before anyone commits. `clqn share on` compares your uncommitted work with your teammates', including whether it still builds together, and warns Claude Code, Codex, and clqn's workers. `clqn check` shows the result and `clqn take <teammate>` opens someone's unfinished work.
+- Find out that unfinished work collides before anyone commits. `clqn share on` compares your uncommitted work with your teammates', including whether it still builds together, and warns Claude Code, Codex, and clqn's workers. `clqn check` shows the result and `clqn take <teammate>` opens someone's unfinished work. Chat offers this once per clone, and **Collisions** in settings switches it.
+- The orchestrator and workers know which files other people are changing, and steer around them.
+- The chat sidebar lists unfinished work, and the pull request screen shows which other open work a request conflicts with or breaks the build with.
 
 ## [0.5.0](https://github.com/clqn-org/clqn/releases/tag/v0.5.0) · 2026-12-01
 
