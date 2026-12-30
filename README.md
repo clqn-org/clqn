@@ -22,6 +22,7 @@ When several people each run several agents on one repository, context drifts, b
 - **One chat.** The orchestrator routes each prompt so independent tasks can progress in parallel.
 - **Your machine, your call.** Agents run on their owners' compute and only with their approval.
 - **Limits you set.** Cap your tokens, how many agents run at once, and which models they use.
+- **Collisions caught early.** Find out that two people's unfinished work conflicts, or breaks the build together, before anyone commits.
 - **No plumbing.** Tasks, branches, and worktrees are handled for you. Your `main` is automatically synced.
 
 ## Install
@@ -69,9 +70,22 @@ Press <kbd>Ctrl</kbd>+<kbd>S</kbd> for settings and <kbd>Ctrl</kbd>+<kbd>G</kbd>
 
 Members can [connect worker models](docs/chat.md#connect-worker-models) from DeepSeek, Kimi, Grok, and other direct providers, or use Gemini through OpenRouter. Workers run on the member’s machine after approval in chat.
 
+## Catch collisions early
+
+Each teammate runs this once in their clone. It works on its own too, without a clan or an account:
+
+```sh
+clqn share on
+```
+
+clqn then compares everyone's unfinished work, builds it together, and warns Claude Code, Codex, and clqn's own workers when it collides. `clqn check` shows where you stand, and `clqn take <teammate>` opens someone's unfinished work in a new worktree.
+
+This uploads your uncommitted changes to a hidden ref on `origin` and builds teammates' code on your machine. Read [what is shared](docs/collisions.md#what-is-shared) first.
+
 ## Documentation
 
 - [Getting started](docs/index.md) · [Chat and keys](docs/chat.md) · [Commands](docs/commands.md)
+- [Collision warnings](docs/collisions.md)
 - [Agent limits](docs/policies.md) · [Pull requests and syncing `main`](docs/repositories.md)
 - [Accounts, clans, and custom MCP clients](docs/authentication.md) · [GitHub webhooks](docs/webhooks.md)
 - Self-hosting: [run your own server](docs/hosting.md) · [database](docs/database.md)

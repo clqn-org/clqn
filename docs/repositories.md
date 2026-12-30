@@ -26,6 +26,10 @@ clqn only fast-forwards a clean checkout of the default branch, even if you're w
 
 After you fix a skipped update, reopen chat or wait for the next push or fallback.
 
+## Before the pull request
+
+In clones that turned on [collision warnings](collisions.md), clqn compares each worker's unfinished work with everyone else's and tells the worker about conflicts before its pull request opens.
+
 ## How merges are recorded
 
 Clan events record assignments, pull requests, approvals, merges, and changes to main. Once the repository's webhook delivers a signed pull request event, a merge on GitHub completes the matching task in chat. If a delivery fails, redeliver it from the repository's webhook settings on GitHub. For older links that only receive push events, clqn records a merge after the leader's clqn checks it with GitHub; run `clqn repo link` again to upgrade the link.

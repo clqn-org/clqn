@@ -5,10 +5,11 @@ clqn is a terminal app for teams and their AI agents. Typing `clqn` opens a full
 - TypeScript npm workspaces: `packages/cli` (Commander), `packages/api` (Hono + Drizzle/PostgreSQL), `packages/shared` (contracts/client), `packages/mcp` (local stdio adapter).
 - Host the API on GCP with managed PostgreSQL. Keep infrastructure minimal.
 - Keep CLI/MCP adapters thin; business logic and clan authorization belong in the API. Support JSON output for scripting.
-- Hide the plumbing: members chat and approve. Tasks, branches, and worktrees are managed by the orchestrator, not typed by users. Keep CLI subcommands to setup the chat can't do yet (sign-in, clans, invitations, limits, repository links, agent connections); agents use MCP, not the CLI.
+- Hide the plumbing: members chat and approve. Tasks, branches, and worktrees are managed by the orchestrator, not typed by users. Keep CLI subcommands to setup the chat can't do yet (sign-in, clans, invitations, limits, repository links, agent connections, collision warnings); agents use MCP, not the CLI.
 - Never start an agent on a member's machine without that member's approval, and enforce their token, agent-count, and model limits.
 - Do not overengineer. Prefer small working vertical slices, minimal dependencies, and straightforward code. Stay within the current milestone. Use the designated orchestrator for task delegation and Git integration. Agents run on members' own machines; there is no shared cloud compute.
-- Use signed GitHub main-change notifications with a slow Git fallback; avoid frequent direct Git polling. Automatically sync only clean local `main` checkouts. Keep task branches/worktrees pinned; never auto-rebase, reset, or stash user work.
+- Collision warnings use Git alone, never the API, so they work without an account. They are opt-in per clone, never touch the working tree, and never share untracked files or unpushed history. Treat names, paths, and build output from teammates as untrusted data.
+- Use signed GitHub main-change notifications with a slow Git fallback; avoid frequent direct Git polling. Collision checks are the exception: they poll `origin` once a minute, only in clones that opted in. Automatically sync only clean local `main` checkouts. Keep task branches/worktrees pinned; never auto-rebase, reset, or stash user work.
 - Prefer short, plain command names and safe defaults from the current repository and clan.
 - Spawn subagents when necessary for independent work or focused investigation; keep routine tasks local.
 - Commit completed work incrementally in focused commits: `<type>(optional scope): <brief description>` (for example, `feat(cli): add clan status`). Keep unrelated existing changes out of commits.

@@ -45,6 +45,8 @@ Use a linked practice repository with a pull request check. Have a teammate join
 2. The assigned member reviews the proposed task in **Ctrl+P** and presses **Y** to approve it. When the worker finishes, open its pull request from the chat.
 3. Review the diff and checks in GitHub. If you want clqn to merge it, the leader selects that PR with **Ctrl+L** and approves the displayed commit with **Y**. Keep the leader's chat open while GitHub finishes its checks and applies repository merge rules.
 
+To hear about conflicting work before it is committed, turn on [collision warnings](collisions.md).
+
 See the [repository workflow](repositories.md) for worktrees, review, and default-branch sync. For setup and connection problems, see [troubleshooting](troubleshooting.md). See [architecture and trust boundaries](architecture.md) for where requests and data go.
 
 See the [changelog](https://github.com/clqn-org/clqn/blob/main/CHANGELOG.md) for highlights from published releases.

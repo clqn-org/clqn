@@ -2,6 +2,10 @@
 
 [GitHub Releases](https://github.com/clqn-org/clqn/releases) holds the full release notes and installation archives. The entries below summarize published releases.
 
+## Unreleased
+
+- Find out that unfinished work collides before anyone commits. `clqn share on` compares your uncommitted work with your teammates', including whether it still builds together, and warns Claude Code, Codex, and clqn's workers. `clqn check` shows the result and `clqn take <teammate>` opens someone's unfinished work.
+
 ## [0.5.0](https://github.com/clqn-org/clqn/releases/tag/v0.5.0) · 2026-12-01
 
 - Attach images and PDFs to chat messages by dragging a file onto the terminal, pasting its path, or pressing Ctrl+V for a clipboard image. The orchestrator sees attached images, and workers get every file from their task.
