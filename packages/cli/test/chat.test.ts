@@ -4,6 +4,7 @@ import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { type ChatState, type ClqnClient, defaultChatSettings } from '@clqn/shared';
 import { runChat } from '../src/chat.js';
+import type { Offer } from '../src/sharing.js';
 
 type Options = NonNullable<Parameters<typeof runChat>[3]>;
 
@@ -88,10 +89,12 @@ async function openChat(t: TestContext, collisions: NonNullable<Options['collisi
   };
 }
 
+const shown = { terms: `Everything that is shared.\n${'A long term that wraps. '.repeat(20)}` } as Offer;
 const collisions = (changes: Partial<NonNullable<Options['collisions']>> = {}) => ({
   enabled: () => true,
-  terms: async () => `Everything that is shared.\n${'A long term that wraps. '.repeat(20)}`,
-  set: async () => '',
+  offer: async () => shown,
+  turnOn: async () => '',
+  turnOff: async () => '',
   status: () => undefined,
   unfinished: () => [],
   compare: () => undefined,
@@ -119,15 +122,19 @@ test('the chat shows who is changing what and which work collides', async (t) =>
 
 test('collisions are turned on only after everything they share has been on screen', async (t) => {
   let on = false;
-  const asked: boolean[] = [];
+  const agreed: Offer[] = [];
   const chat = await openChat(
     t,
     collisions({
       enabled: () => on,
-      set: async (next) => {
-        asked.push(next);
-        on = next;
-        return next ? 'Collisions on · sharing as ann' : 'Collisions off';
+      turnOn: async (offer) => {
+        agreed.push(offer);
+        on = true;
+        return 'Collisions on · sharing as ann';
+      },
+      turnOff: async () => {
+        on = false;
+        return 'Collisions off';
       },
     }),
   );
@@ -141,14 +148,14 @@ test('collisions are turned on only after everything they share has been on scre
   await chat.press('\r');
   await chat.press('n');
   await chat.shows(/› Collisions\s+Off/);
-  assert.deepEqual(asked, [], 'Enter and N agree to nothing');
+  assert.deepEqual(agreed, [], 'Enter and N agree to nothing');
   await chat.press('\r');
   await chat.shows(/Y Turn on/);
   chat.resize(28, 12);
   await chat.press('\x1b[B');
   await chat.shows(/Enlarge the terminal to\s+read what this shares/);
   await chat.press('y');
-  assert.deepEqual(asked, [], 'a yes needs the terms on screen');
+  assert.deepEqual(agreed, [], 'a yes needs the terms on screen');
   chat.resize(110, 30);
   await chat.press('\x1b[B');
   await chat.shows(/Y Turn on/);
@@ -157,7 +164,8 @@ test('collisions are turned on only after everything they share has been on scre
   await chat.shows(/sharing as ann/);
   await chat.press('\r');
   await chat.shows(/› Collisions\s+Off/);
-  assert.deepEqual(asked, [true, false]);
+  assert.equal(agreed.length, 1);
+  assert.equal(agreed[0], shown, 'a yes is to what was on screen, not to newer settings');
 });
 
 test('the leader sees what a pull request collides with while deciding on it', async (t) => {

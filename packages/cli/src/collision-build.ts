@@ -22,6 +22,8 @@ export interface BuildTarget {
   root: string;
   commonDir: string;
   command: string;
+  // A file that exists for as long as this build is allowed to run.
+  consent?: string | undefined;
 }
 interface Trees {
   mine: string;
@@ -82,6 +84,13 @@ export async function breaksTogether(
   return { output: together.output };
 }
 
+const allowed = ({ consent }: BuildTarget) =>
+  !consent ||
+  access(consent).then(
+    () => true,
+    () => false,
+  );
+
 let queue: Promise<unknown> = Promise.resolve();
 
 // Builds one tree in a clean copy. Results are remembered by tree, and builds run one at a time.
@@ -97,6 +106,7 @@ export function buildTree(target: BuildTarget, tree: string, signal?: AbortSigna
       JSON.parse(await readFile(cachePath, 'utf8').catch(() => '{}')) as Record<string, BuildResult>;
     const known = (await read().catch(() => ({}) as Record<string, BuildResult>))[key];
     if (known) return known;
+    if (!(await allowed(target))) throw new Error('Sharing was turned off');
     const built = await buildCopy(target, tree, signal);
     // A slow build is remembered too, or it would run again on every check.
     const all = Object.entries(await read().catch(() => ({}))).slice(1 - remembered);
@@ -124,7 +134,7 @@ async function removeLeftovers(parent: string) {
 }
 
 async function buildCopy(target: BuildTarget, tree: string, signal?: AbortSignal): Promise<BuildResult> {
-  const { root, commonDir, command } = target;
+  const { root, commonDir } = target;
   const installed = await realpath(await installedRoot(target));
   // Inside .git, so Node also finds the packages installed in the project by looking up the folder tree.
   const directory = join(commonDir, 'clqn', `build-${randomUUID().slice(0, 8)}`);
@@ -143,7 +153,7 @@ async function buildCopy(target: BuildTarget, tree: string, signal?: AbortSignal
     const packages = manifests.map((file) => dirname(file));
     // Packages in this repository must resolve to the copy, not to the live checkout they are linked to.
     for (const path of new Set(['.', ...packages])) await linkModules(installed, directory, path);
-    return await run(command, directory, installed, commonDir, signal);
+    return await run(target, directory, installed, signal);
   } finally {
     // Removes links without following them.
     await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
@@ -177,19 +187,14 @@ async function linkModules(root: string, copy: string, path: string) {
   }
 }
 
-function run(
-  command: string,
-  directory: string,
-  root: string,
-  commonDir: string,
-  signal?: AbortSignal,
-): Promise<BuildResult> {
+function run(target: BuildTarget, directory: string, installed: string, signal?: AbortSignal): Promise<BuildResult> {
+  const { command, commonDir } = target;
   // The build runs teammates' code, so it gets no credentials from the environment.
   const env: NodeJS.ProcessEnv = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => buildVariable.test(name)),
   );
   const pathName = Object.keys(env).find((name) => name.toUpperCase() === 'PATH') ?? 'PATH';
-  env[pathName] = [join(root, 'node_modules', '.bin'), env[pathName]].filter(Boolean).join(delimiter);
+  env[pathName] = [join(installed, 'node_modules', '.bin'), env[pathName]].filter(Boolean).join(delimiter);
   Object.assign(env, { CI: '1', NO_COLOR: '1', CARGO_TARGET_DIR: join(commonDir, 'clqn', 'cargo') });
   return new Promise((resolve, reject) => {
     const child = spawn(command, {
@@ -203,6 +208,7 @@ function run(
     });
     let output = '';
     let timedOut = false;
+    let revoked = false;
     const collect = (chunk: Buffer) => {
       if (output.length < outputLimit) output += chunk.toString();
     };
@@ -224,11 +230,17 @@ function run(
       timedOut = true;
       stop();
     }, timeout);
+    const watch = setInterval(async () => {
+      if (revoked || (await allowed(target))) return;
+      revoked = true;
+      stop();
+    }, 500);
     signal?.addEventListener('abort', stop, { once: true });
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
     const done = () => {
       clearTimeout(timer);
+      clearInterval(watch);
       signal?.removeEventListener('abort', stop);
     };
     child.once('error', (error) => {
@@ -238,6 +250,7 @@ function run(
     child.once('close', (code) => {
       done();
       if (signal?.aborted) reject(signal.reason);
+      else if (revoked) reject(new Error('Sharing was turned off'));
       else
         resolve({
           ok: code === 0,

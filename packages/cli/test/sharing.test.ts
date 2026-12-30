@@ -15,7 +15,7 @@ import {
 } from '../src/collisions.js';
 import { landingFrame } from '../src/landing.js';
 import { GoBack } from '../src/setup.js';
-import { disableSharing, enableSharing, offerSharing } from '../src/sharing.js';
+import { acceptOffer, disableSharing, enableSharing, makeOffer, offerSharing } from '../src/sharing.js';
 import { git, sharedRepository } from './shared-repository.js';
 
 function prompts(answer: number | Error) {
@@ -52,7 +52,9 @@ test('chat setup explains sharing, asks once, and remembers no', async (t) => {
   assert.match(no.questions[0]!, /uploaded to a hidden ref on origin; everyone who can read .* can read them/);
   assert.match(no.questions[0]!, /"npm run typecheck" runs on teammates' unfinished code on this machine/);
   assert.match(no.questions[0]!, /Claude Code and Codex get hooks/);
-  assert.match(no.questions[0]!, /Names of files being changed go to .* model providers/);
+  assert.match(no.questions[0]!, /Teammates see you as "ann"/);
+  assert.match(no.questions[0]!, /New files stay here until you git add them, except in clqn workers' task folders/);
+  assert.match(no.questions[0]!, /model providers, see the names of files being changed and lines that collide/);
   assert.match(no.printed.join(), /Ctrl\+S/);
   assert.equal(await sharingWorkspace(project), undefined);
   const again = prompts(0);
@@ -78,9 +80,12 @@ test('a yes counts only while everything it agrees to is on screen', async (t) =
   assert.equal(later.questions.length, 1, 'neither was an answer, so it is asked again');
 
   const view = { color: false, links: false, directory: '~/project', log: ['Welcome'] };
-  const prompt = { question: later.questions[0]!, answer: '', choices: ['Yes', 'No'], selected: 1 };
+  // This is read before anything is agreed to, so it has to fit an ordinary terminal with every line it can have.
+  const longest = `${later.questions[0]!}\n${'To find work that breaks together, "npm run typecheck" runs on teammates’ unfinished code. '.repeat(2)}`;
+  const prompt = { question: longest, answer: '', choices: ['Yes', 'No'], selected: 1 };
   const fits = (columns: number, rows: number) => landingFrame({ ...view, columns, rows, prompt }).promptFits;
   assert.equal(fits(100, 34), true);
+  assert.equal(fits(80, 24), true);
   assert.equal(fits(60, 24), true);
   assert.notEqual(fits(28, 12), true);
 });
@@ -103,10 +108,10 @@ test('a problem with agent settings never hides whether sharing is on', async (t
   // Git cannot change its configuration, so sharing stays on and the chat must keep saying so.
   const lock = join(project, '.git', 'config.lock');
   await writeFile(lock, '');
-  await assert.rejects(chat.set(false));
+  await assert.rejects(chat.turnOff());
   assert.equal(chat.enabled(), true);
   await rm(lock);
-  await chat.set(false);
+  await chat.turnOff();
   assert.equal(chat.enabled(), false);
   assert.equal(await sharingWorkspace(project), undefined);
 });
@@ -122,13 +127,37 @@ test('a choice to compare text only survives turning sharing off and on', async 
   assert.equal(work.build, undefined);
   const chat = chatCollisions({ project, watch: idleWatch() });
   t.after(() => chat.stop());
-  await chat.set(false);
-  assert.doesNotMatch(await chat.terms(), /npm run typecheck/);
-  await chat.set(true);
+  await chat.turnOff();
+  assert.doesNotMatch((await chat.offer()).terms, /npm run typecheck/);
+  await chat.turnOn(await chat.offer());
   assert.equal((await sharingWorkspace(project))?.build, undefined);
   // A detected command is used again once the member asks for one.
   await enableSharing(await workspace(project), { name: 'ann', build: 'npm run typecheck', runtimes: async () => [] });
-  assert.match(await chat.terms(), /"npm run typecheck" runs/);
+  assert.match((await chat.offer()).terms, /"npm run typecheck" runs/);
+});
+
+test('a yes turns on what was shown, and nothing that changed meanwhile', async (t) => {
+  const script = (command: string) => ({ 'package.json': `{ "scripts": { "${command}": "node --version" } }\n` });
+  const f = await sharedRepository(t, script('test'));
+  const project = await clone(f, 'ann');
+  const runtimes = async () => [];
+  const changes: [string, () => Promise<unknown>][] = [
+    ['a build command', () => f.write(project, script('typecheck'))],
+    ['another name', () => git(project, 'config', 'user.name', 'somebody else')],
+    ['another origin', () => git(project, 'remote', 'set-url', 'origin', join(f.root, 'elsewhere.git'))],
+  ];
+  for (const [what, change] of changes) {
+    const offer = await makeOffer(project);
+    await change();
+    await assert.rejects(acceptOffer(offer, runtimes), /Read the terms again/, what);
+    assert.equal(await sharingWorkspace(project), undefined, what);
+  }
+  await git(project, 'remote', 'set-url', 'origin', f.remote);
+  const chosen = await makeOffer(project, { name: 'Ann Lee', build: false });
+  assert.doesNotMatch(chosen.terms, /typecheck/);
+  const { work } = await acceptOffer(chosen, runtimes);
+  assert.deepEqual([work.name, work.build], ['ann-lee', undefined]);
+  assert.equal((await sharingWorkspace(project))?.textOnly, true);
 });
 
 test('turning sharing off, or closing the chat, ends the work it started', async (t) => {
@@ -148,7 +177,7 @@ test('turning sharing off, or closing the chat, ends the work it started', async
   });
   assert.equal(chat.unfinished().length, 1);
   chat.compare([request('a')]);
-  await chat.set(false);
+  await chat.turnOff();
   assert.deepEqual(cancelled, ['proof', 'watch']);
   assert.equal(signals[0]!.aborted, true);
   assert.equal(chat.comparing(), false);
@@ -207,7 +236,7 @@ test('the chat knows who is changing what, and turns sharing on and off', async 
   };
   await until(() => chat.enabled() === false);
   assert.deepEqual(chat.unfinished(), []);
-  assert.match(await chat.set(true), /Collisions on · sharing as ann/);
+  assert.match(await chat.turnOn(await chat.offer()), /Collisions on · sharing as ann/);
   assert.equal(chat.enabled(), true);
   await until(() => chat.unfinished().length === 2);
   assert.deepEqual(chat.unfinished(), [
@@ -215,7 +244,7 @@ test('the chat knows who is changing what, and turns sharing on and off', async 
     { name: 'bob', label: 'login-fix', branch: 'main', files: ['shared.txt'], collides: true },
   ]);
   assert.equal(chat.status(), 'Collides with bob (login-fix) in shared.txt');
-  assert.match(await chat.set(false), /removed from origin/);
+  assert.match(await chat.turnOff(), /removed from origin/);
   assert.equal(chat.status(), undefined);
   assert.doesNotMatch(await f.shared(), /ann/);
   await until(() => chat.unfinished().length === 0);

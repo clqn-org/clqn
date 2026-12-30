@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { sourceNodeArgs } from '../../../scripts/test-node.js';
@@ -13,6 +14,7 @@ import {
   collisionSummary,
   collisionWarning,
   mateName,
+  running,
   sharingWorkspace,
   turnSharingOff,
   turnSharingOn,
@@ -379,9 +381,53 @@ test('a build that has not started is dropped when sharing is turned off elsewhe
   await turnSharingOff(bob);
   // Settings read before sharing was turned off, as a check in progress would have.
   await git(bob.root, 'fetch', 'origin', '+refs/clqn/wip/*:refs/clqn/wip/*');
-  const { collisions } = await checkCollisions(bob);
+  await assert.rejects(checkCollisions(bob), /Sharing was turned off/);
+  assert.equal(await exists(join(bob.commonDir, 'clqn')), false, 'nothing is built or remembered');
+});
+
+test('turning sharing off ends a build that another process has already started', async (t) => {
+  const f = await sharedRepository(t, {
+    'check.mjs':
+      'import { writeFileSync } from "node:fs";\nwriteFileSync("../started", String(process.pid));\nsetTimeout(() => {}, 60_000);\n',
+  });
+  const alice = await f.person('alice');
+  const bob = await f.person('bob', 'node check.mjs');
+  await f.write(alice.root, { 'alice.txt': 'alice\n', 'shared.txt': 'ALICE\ntwo\nthree\n' });
+  await checkCollisions(alice);
+  await f.write(bob.root, { 'shared.txt': 'one\ntwo\nBOB\n' });
+  const check = assert.rejects(checkCollisions(bob), /Sharing was turned off/);
+  const started = join(bob.commonDir, 'clqn', 'started');
+  for (let i = 0; i < 1500 && !(await exists(started)); i++) await delay(20);
+  const pid = Number(await readFile(started, 'utf8'));
+  const before = Date.now();
+  await turnSharingOff(bob);
+  await check;
+  assert.ok(Date.now() - before < 30_000, 'the build did not run to its end');
+  for (let i = 0; i < 500 && running(pid); i++) await delay(20);
+  assert.equal(running(pid), false);
+});
+
+test('a new origin gets nobody’s work, and builds nothing, until it is agreed to', async (t) => {
+  const f = await sharedRepository(t, project);
+  const alice = await f.person('alice');
+  await f.write(alice.root, changed);
+  await checkCollisions(alice);
+  const bob = await f.person('bob', 'node check.mjs');
+  await f.write(bob.root, caller);
+  await git(bob.root, 'add', '.');
+  const elsewhere = join(f.root, 'elsewhere.git');
+  await git(f.root, 'clone', '--mirror', f.remote, elsewhere);
+  await git(bob.root, 'remote', 'set-url', 'origin', elsewhere);
+  const { collisions, notes } = await checkCollisions(bob);
   assert.deepEqual(collisions, []);
+  assert.match(notes.join('\n'), /Your work was not shared, because origin has changed/);
+  assert.match(notes.join('\n'), /Nothing was built, because origin has changed/);
+  assert.doesNotMatch(await git(elsewhere, 'for-each-ref'), /bob/);
   assert.equal(await exists(join(bob.commonDir, 'clqn', 'builds.json')), false);
+  const again = await checkCollisions(await turnSharingOn(bob, 'bob', 'node check.mjs'));
+  assert.deepEqual(again.notes, []);
+  assert.equal(again.collisions[0]?.kind, 'build');
+  assert.match(await git(elsewhere, 'for-each-ref'), /bob/);
 });
 
 test('builds run without credentials and use the copy of workspace packages, even from a linked worktree', async (t) => {
@@ -457,7 +503,7 @@ test('a check already running cannot share again after sharing is turned off', a
   await f.write(alice.root, { 'shared.txt': 'ALICE\ntwo\nthree\n' });
   await checkCollisions(alice);
   await Promise.all([
-    checkCollisions(alice, { label: 'started before' }),
+    checkCollisions(alice, { label: 'started before' }).catch(() => undefined),
     turnSharingOff(alice),
     checkCollisions(alice, { label: 'started during' }).catch(() => undefined),
   ]);
@@ -500,10 +546,11 @@ test('the commands share, compare, take over, and stop from a terminal without s
   const renamed = await terms('--no-hooks', '--name', 'someone');
   await assert.rejects(run('share', 'on', '--no-hooks', '--agree', renamed.code), /Sharing is still off/);
   assert.equal(await sharingWorkspace(bob), undefined);
-  assert.match(
-    (await run('share', 'on', '--no-hooks', '--agree', (await terms('--no-hooks')).code)).stdout,
-    /Sharing as bob-jones/,
-  );
+  const { code } = await terms('--no-hooks');
+  await assert.rejects(run('share', 'on', '--no-hooks', '--agree', '00000000'), /Sharing is still off/);
+  await assert.rejects(run('share', 'on', '--no-hooks', '--agree', code), /still off/, 'newer terms replace a code');
+  const latest = await terms('--no-hooks');
+  assert.match((await run('share', 'on', '--no-hooks', '--agree', latest.code)).stdout, /Sharing as bob-jones/);
   await writeFile(join(bob, 'shared.txt'), 'one\nBOB\nthree\n');
   const { stdout } = await run('check');
   assert.match(stdout, /You \(bob-jones\): 1 file changed/);
@@ -511,6 +558,12 @@ test('the commands share, compare, take over, and stop from a terminal without s
   const json: Check = JSON.parse((await run('--json', 'check')).stdout);
   assert.deepEqual(conflicts(json), [{ kind: 'conflict', name: 'alice', files: ['shared.txt'] }]);
   assert.match((await run('share')).stdout, /Sharing as bob-jones/);
+
+  assert.match((await run('diff', 'alice')).stdout, /-two\r?\n\+ALICE/);
+  await writeFile(join(bob, 'shared.txt'), 'one\ntwo\nthree\n');
+  assert.match((await run('diff', 'alice')).stdout, /not changing the same files/);
+  assert.deepEqual(JSON.parse((await run('--json', 'diff', 'alice', '--all')).stdout).files, ['shared.txt']);
+  await writeFile(join(bob, 'shared.txt'), 'one\nBOB\nthree\n');
 
   await assert.rejects(run('take', 'carol'), /Nobody called carol/);
   const taken = JSON.parse((await run('--json', 'take', 'alice')).stdout);
@@ -522,4 +575,5 @@ test('the commands share, compare, take over, and stop from a terminal without s
   await run('share', 'off');
   assert.doesNotMatch(await f.shared(), /bob/);
   assert.match(await f.shared(), /alice/);
+  await assert.rejects(run('share', 'on', '--no-hooks', '--agree', latest.code), /still off/, 'a code works once');
 });

@@ -1,6 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { copyFile, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { devNull } from 'node:os';
+import { access, copyFile, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { breaksTogether, isBuildInput } from './collision-build.js';
@@ -33,7 +32,9 @@ export interface Workspace {
   // This member chose to compare text only, so no command is detected for them.
   textOnly?: boolean | undefined;
   // Merge programs from this machine's Git configuration, which a comparison must not start.
-  mergeDrivers?: boolean | undefined;
+  mergeDrivers?: string[] | undefined;
+  // Where this member agreed to upload. Work is never sent anywhere else.
+  destination?: string | undefined;
   // Set once this member has said no, so the chat does not ask again.
   asked?: boolean | undefined;
 }
@@ -95,7 +96,8 @@ export async function workspace(cwd: string, signal?: AbortSignal): Promise<Work
     clone: config.get('clqn.clone'),
     build: config.get('clqn.build') || undefined,
     textOnly: config.get('clqn.build') === '',
-    mergeDrivers: [...config.keys()].some((key) => key.startsWith('merge.')),
+    mergeDrivers: [...config.keys()].filter((key) => key.startsWith('merge.')).map((key) => key.slice(6, -7)),
+    destination: config.get('clqn.destination'),
     asked: config.has('clqn.asked'),
   };
 }
@@ -221,18 +223,25 @@ const commitTree = (
     { env: identity(work.name!, date) },
   );
 
-const emptyTree = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+// Git can start a program from this machine's configuration to merge some files. A comparison must not start one, so
+// each is replaced with Git's own text merge. The environment also carries names that a -c option cannot.
+function withoutMergePrograms(names: string[]): NodeJS.ProcessEnv {
+  const first = Number(process.env.GIT_CONFIG_COUNT) || 0;
+  return Object.assign(
+    { GIT_CONFIG_COUNT: String(first + names.length) },
+    ...names.map((name, index) => ({
+      [`GIT_CONFIG_KEY_${first + index}`]: `merge.${name}.driver`,
+      [`GIT_CONFIG_VALUE_${first + index}`]: 'git merge-file -q %A %O %B || exit 1',
+    })),
+  );
+}
 
 async function merge(work: Workspace, ours: string, theirs: string, signal?: AbortSignal) {
   const { stdout, code } = await gitResult(
     work.root,
-    [
-      ...(work.mergeDrivers ? ['-c', `core.attributesFile=${devNull}`] : []),
-      ...['merge-tree', '--write-tree', '--no-messages', '--name-only', '-z', ours, theirs],
-    ],
+    ['merge-tree', '--write-tree', '--no-messages', '--name-only', '-z', ours, theirs],
     signal,
-    // Merge programs run only for paths that attributes assign to them, so ignore the attributes in that case.
-    { allow: [1], ...(work.mergeDrivers ? { env: { GIT_ATTR_SOURCE: emptyTree } } : {}) },
+    { allow: [1], ...(work.mergeDrivers?.length ? { env: withoutMergePrograms(work.mergeDrivers) } : {}) },
   );
   const [tree, ...files] = stdout.split('\0').filter(Boolean);
   if (!tree || !shaPattern.test(tree)) throw new Error('Git could not test the merge');
@@ -256,6 +265,27 @@ type Comparison =
   // The builds could not be compared.
   | { kind: 'skipped'; reason: string };
 
+// Exists while sharing is on. Turning it off removes this first, which ends builds and checks already running in this
+// chat, in another terminal, or beside an agent.
+export const consentPath = (work: Workspace) => join(work.commonDir, 'clqn', 'consent');
+const turnedOff = 'Sharing was turned off';
+const consented = (work: Workspace) =>
+  access(consentPath(work)).then(
+    () => true,
+    () => false,
+  );
+
+// Whether merging some work into a tree would leave that tree as it is.
+export async function alreadyIncludes(
+  work: Workspace,
+  whole: { commit: string; tree: string },
+  part: string,
+  signal?: AbortSignal,
+) {
+  const merged = await merge(work, whole.commit, part, signal);
+  return !merged.conflict && merged.tree === whole.tree;
+}
+
 // Whether two pieces of work collide. Undefined when they fit together.
 export async function compareWork(
   work: Workspace,
@@ -278,11 +308,12 @@ export async function compareWork(
   ] as const)
     if (await foreignBuildInputs(work, tree, own, signal))
       return { kind: 'skipped', reason: `${name} brings changed build settings or dependencies, so it was not built` };
-  // Sharing may have been turned off, here or in another terminal, since this comparison started.
-  if ((await settings(work.root, signal)).get('clqn.name') !== work.name)
-    return { kind: 'skipped', reason: 'Sharing was turned off' };
+  if (!(await consented(work))) return { kind: 'skipped', reason: turnedOff };
+  // Code from a repository this member did not agree to is not built either.
+  const problem = await destinationProblem(work, signal);
+  if (problem) return { kind: 'skipped', reason: `Nothing was built, because ${problem}` };
   const broken = await breaksTogether(
-    { root: work.root, commonDir: work.commonDir, command: work.build },
+    { root: work.root, commonDir: work.commonDir, command: work.build, consent: consentPath(work) },
     { mine: mine.tree, theirs, combined: merged.tree, myName: mine.name, theirName: other.name },
     signal,
   );
@@ -447,7 +478,8 @@ async function compareCheckout(work: Workspace, options: CheckOptions): Promise<
     result.files = await changedFiles(work, base, commit, signal);
     const shared = options.includeNew ? files.local : files.shared;
     if (!options.includeNew) result.unshared = files.unshared;
-    if (!(await oneDestination(work, signal))) result.notes.push(`${elsewhere}, so your work was not shared`);
+    const problem = await destinationProblem(work, signal);
+    if (problem) result.notes.push(`Your work was not shared, because ${problem}`);
     else
       try {
         await exclusively(work, () => share(work, shared, parents, options.label, signal), signal);
@@ -457,6 +489,7 @@ async function compareCheckout(work: Workspace, options: CheckOptions): Promise<
       }
     mine = { commit, tree: files.local };
   }
+  if (!(await consented(work))) throw new Error(turnedOff);
   try {
     await fetchMates(work, options.maxFetchAge, signal);
   } catch {
@@ -485,6 +518,7 @@ async function compareCheckout(work: Workspace, options: CheckOptions): Promise<
       result.collisions.push({ kind: 'build', with: others, files: [], output: found.output });
     else if (found && !result.notes.includes(found.reason)) result.notes.push(found.reason);
   }
+  if (!(await consented(work))) throw new Error(turnedOff);
   return result;
 }
 
@@ -497,12 +531,16 @@ const address = (url: string) => {
 };
 // Snapshots build on commits the fetch side already has. Pushed elsewhere, those commits and their history would
 // go along, to a repository other people may be able to read.
-async function oneDestination(work: Workspace, signal?: AbortSignal): Promise<boolean> {
+async function destinationProblem(work: Workspace, signal?: AbortSignal): Promise<string | undefined> {
   const urls = [
     ...lines(await git(work.root, ['remote', 'get-url', '--all', 'origin'], signal)),
     ...lines(await git(work.root, ['remote', 'get-url', '--push', '--all', 'origin'], signal)),
   ];
-  return urls.length === 2 && address(urls[0]!) === address(urls[1]!);
+  if (urls.length !== 2 || address(urls[0]!) !== address(urls[1]!)) return elsewhere;
+  // Whoever can read the new place is not who this member agreed to share with.
+  if (work.name && address(urls[0]!) !== work.destination)
+    return 'origin has changed since you agreed to share. Turn sharing on again to use the new one';
+  return undefined;
 }
 
 const lockWait = 3 * 60 * 1000;
@@ -531,7 +569,7 @@ async function exclusively<T>(work: Workspace, task: () => Promise<T>, signal?: 
     await rm(lock, { force: true });
   }
 }
-const running = (pid: number) => {
+export const running = (pid: number) => {
   try {
     process.kill(pid, 0);
     return true;
@@ -545,6 +583,8 @@ async function share(work: Workspace, tree: string, parents: string[], label?: s
   // Sharing may have been turned off or renamed since this check started.
   const now = await settings(work.root, signal);
   if (now.get('clqn.name') !== work.name || now.get('clqn.clone') !== work.clone) return;
+  await mkdir(join(work.commonDir, 'clqn'), { recursive: true });
+  await writeFile(consentPath(work), '');
   const ref = ownRef(work);
   const known = await entries(work, signal);
   const current = known.find((entry) => entry.ref === ref);
@@ -589,7 +629,8 @@ const supported = async (root: string) => {
 };
 
 // Whether this clone is able to share at all, so nobody is asked about something that cannot work.
-export const canShare = async (work: Workspace) => (await supported(work.root)) && (await oneDestination(work));
+export const canShare = async (work: Workspace) =>
+  (await supported(work.root)) && !(await destinationProblem({ ...work, name: undefined }));
 export const sharingDeclined = (work: Workspace) => git(work.root, ['config', '--local', 'clqn.asked', 'true']);
 
 // A build of false records the choice to compare text only.
@@ -599,20 +640,31 @@ export async function turnSharingOn(
   build: string | false | undefined,
 ): Promise<Workspace> {
   if (!(await supported(work.root))) throw new Error('Update Git to 2.38 or newer to check for collisions');
-  if (!(await oneDestination(work))) throw new Error(`Cannot share: ${elsewhere}`);
+  // Checked without a name, because agreeing again is how a new destination is accepted.
+  const problem = await destinationProblem({ ...work, name: undefined });
+  if (problem) throw new Error(`Cannot share: ${problem}`);
+  const destination = address(await git(work.root, ['remote', 'get-url', 'origin']));
   const clone = work.clone ?? randomBytes(4).toString('hex');
   await exclusively(work, async () => {
     // Withdraw snapshots shared under an earlier name, so teammates do not see this work twice.
     if (work.name && work.name !== name) await withdraw(work);
-    const values = { base: work.base, clone, ...(build === undefined ? {} : { build: build || '' }), name };
+    const values = {
+      base: work.base,
+      clone,
+      destination,
+      ...(build === undefined ? {} : { build: build || '' }),
+      name,
+    };
     if (build === undefined)
       await gitResult(work.root, ['config', '--local', '--unset-all', 'clqn.build'], undefined, { allow: [5] });
     // Builds that failed under an earlier setup get another try.
     await rm(join(work.commonDir, 'clqn', 'builds.json'), { force: true });
+    await mkdir(join(work.commonDir, 'clqn'), { recursive: true });
+    await writeFile(consentPath(work), '');
     for (const [key, value] of Object.entries(values))
       await git(work.root, ['config', '--local', `clqn.${key}`, value]);
   });
-  return { ...work, name, clone, build: build || undefined, textOnly: build === false };
+  return { ...work, name, clone, destination, build: build || undefined, textOnly: build === false };
 }
 
 async function withdraw(work: Workspace) {
@@ -629,15 +681,23 @@ async function withdraw(work: Workspace) {
 // Stops sharing locally first, so nothing is shared again even if origin cannot be reached.
 export async function turnSharingOff(work: Workspace): Promise<void> {
   if (work.name) await git(work.root, ['config', '--local', '--unset-all', 'clqn.name']);
+  await rm(consentPath(work), { force: true });
   await sharingDeclined(work);
   try {
     // Waits for a check that is already uploading, then removes what it shared.
-    await exclusively(work, () => withdraw(work));
+    await exclusively(work, async () => {
+      // That check may have put this back.
+      await rm(consentPath(work), { force: true });
+      await withdraw(work);
+    });
   } catch {
     throw new Error('Sharing is off, but your last snapshot is still on origin. Run clqn share off again when online');
   }
   for (const { ref } of await entries(work)) await git(work.root, ['update-ref', '-d', ref]);
-  await rm(join(work.commonDir, 'clqn'), { recursive: true, force: true });
+  // A build that is just ending can hold its folder for a moment longer.
+  await rm(join(work.commonDir, 'clqn'), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(
+    () => undefined,
+  );
 }
 
 export const findMates = async (work: Workspace, who: string): Promise<(Entry & { name: string; id: string })[]> => {

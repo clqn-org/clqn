@@ -124,7 +124,7 @@ export type LandingFrame = Frame & {
   links: { row: number; column: number; size: number; url: string }[];
   history?: { offset: number; max: number; pageSize: number };
 };
-export function landingFrame(view: LandingView): LandingFrame {
+export function landingFrame(view: LandingView, logoSide = true): LandingFrame {
   const { columns, rows, color } = view;
   const sizeNotice = terminalSizeNotice(columns, rows);
   if (sizeNotice) return { lines: [sizeNotice], links: [] };
@@ -166,7 +166,7 @@ export function landingFrame(view: LandingView): LandingFrame {
   const body = inner - 4;
   // The flow sits well clear of the logo and the top border when there is room.
   const gap = 8;
-  const sidebar = body >= 34 + gap + 30 ? 34 : 0;
+  const sidebar = logoSide && body >= 34 + gap + 30 ? 34 : 0;
   const pane = sidebar ? body - sidebar - gap : body;
   const detailWidth = Math.min(34, sidebar || pane);
   const details = [
@@ -207,7 +207,8 @@ export function landingFrame(view: LandingView): LandingFrame {
     const back = view.prompt.back === false ? '' : 'Esc Back  ·  ';
     let keys = `${back}Ctrl+C Quit`;
     if (choices) {
-      input.push(...wrap(question.trimEnd(), pane).map((line) => tone(line, peach)));
+      const asked = view.prompt.question.trimEnd().split('\n');
+      input.push(...asked.flatMap((line) => wrap(plain(line), pane)).map((line) => tone(line, peach)));
       // Long menus show a window that keeps the selection in view.
       const selected = Math.max(0, Math.min(choices.length - 1, view.prompt.selected ?? 0));
       const room = Math.max(1, height - input.length - 3);
@@ -233,6 +234,8 @@ export function landingFrame(view: LandingView): LandingFrame {
       input[hintRow] = paint(choices ? 'PgUp PgDn Scroll' : '↑↓ PgUp PgDn Scroll', 'muted');
     }
   }
+  // A long question matters more than the logo beside it.
+  if (sidebar && input.length > height) return landingFrame(view, false);
   const pageSize = Math.max(0, height - input.length);
   const max = view.content || pageSize === 0 ? 0 : Math.max(0, flow.length - pageSize);
   const offset = Math.max(0, Math.min(max, view.scroll ?? 0));

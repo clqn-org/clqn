@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
@@ -10,13 +10,13 @@ import {
   fetchMates,
   findMates,
   mateLabel,
-  mateName,
   sharingWorkspace,
+  type Workspace,
   workspace,
 } from './collisions.js';
-import { git, inside, unusedPath } from './git.js';
+import { git, gitFields, inside, unusedPath } from './git.js';
 import { type Runtime, runtimes } from './runtimes.js';
-import { chosenBuild, defaultName, disableSharing, enableSharing, sharingTerms } from './sharing.js';
+import { acceptOffer, disableSharing, makeOffer, type Offer } from './sharing.js';
 import { plain } from './text.js';
 
 type Output = (value: unknown, human: string) => void;
@@ -69,25 +69,37 @@ interface ShareOptions {
   path: string;
 }
 
-// What this person would agree to, with a code that changes whenever that does. Someone acting for them, such as a
-// coding agent, can only pass the code on after the terms were printed.
-async function shareTerms(options: ShareOptions, plugin: boolean) {
-  const current = await workspace(options.path);
-  const name = options.name === undefined ? await defaultName(current) : mateName(options.name);
-  if (!name) throw new Error('Choose the name teammates will see: clqn share on --name <name>');
-  const build = options.build ?? (await chosenBuild(current));
-  // A plugin brings its own hooks.
-  const hooks = !plugin && options.hooks !== false;
-  const terms = `Teammates see you as "${name}".\n${await sharingTerms(current, build, hooks)}`;
-  return { current, name, build, hooks, terms, code: createHash('sha256').update(terms).digest('hex').slice(0, 8) };
+const agreementLifetime = 60 * 60 * 1000;
+const agreementPath = (work: Workspace) => join(work.commonDir, 'clqn-agreement.json');
+const digest = (terms: string) => createHash('sha256').update(terms).digest('hex');
+
+// Someone acting for a person, such as a coding agent, agrees with a code that exists only once these terms were
+// printed for this clone. It works once, for an hour, and for nothing else.
+async function printableAgreement(offer: Offer): Promise<string> {
+  const code = randomBytes(4).toString('hex');
+  const agreement = JSON.stringify({ code, terms: digest(offer.terms), at: Date.now() });
+  await writeFile(agreementPath(offer.work), agreement, { mode: 0o600 });
+  return code;
+}
+
+async function agreed(offer: Offer, code: string): Promise<boolean> {
+  const path = agreementPath(offer.work);
+  const saved = await readFile(path, 'utf8').then(
+    (text) => JSON.parse(text) as { code: string; terms: string; at: number },
+    () => undefined,
+  );
+  if (!saved || saved.code !== code) return false;
+  await rm(path, { force: true });
+  return saved.terms === digest(offer.terms) && Date.now() - saved.at < agreementLifetime;
 }
 
 async function turnOn(options: ShareOptions, plugin: boolean, output: Output) {
-  const { current, name, build, hooks, terms, code } = await shareTerms(options, plugin);
-  if (options.agree !== code) {
+  const offer = await makeOffer(options.path, { ...options, plugin });
+  const { name, build, terms } = offer;
+  if (!options.agree || !(await agreed(offer, options.agree))) {
     if (!process.stdin.isTTY || !process.stdout.isTTY)
       throw new Error(
-        `Sharing is still off. Show these terms to the person whose work this is, and ask them first:\n${terms}\nOnly after they say yes, run the same command with --agree ${code}`,
+        `Sharing is still off. Show these terms to the person whose work this is, and ask them first:\n${terms}\nOnly after they say yes, run the same command with --agree ${await printableAgreement(offer)}`,
       );
     const terminal = createInterface({ input: process.stdin, output: process.stdout });
     const answer = await terminal.question(
@@ -99,7 +111,7 @@ async function turnOn(options: ShareOptions, plugin: boolean, output: Output) {
       return;
     }
   }
-  const { work, notes, proof } = await enableSharing(current, { name, build, hooks });
+  const { work, notes, proof } = await acceptOffer(offer);
   const check = await checkCollisions(work);
   // Prove the command works in a clean copy now, instead of silently skipping every comparison later.
   const built = await proof;
@@ -116,28 +128,59 @@ async function turnOn(options: ShareOptions, plugin: boolean, output: Output) {
   );
 }
 
-async function take(who: string, options: { path?: string }, output: Output) {
-  const work = await workspace('.');
-  await fetchMates(work);
+async function pickMate(work: Workspace, who: string, command: string) {
   const found = await findMates(work, who);
   if (!found.length) throw new Error(`Nobody called ${who} is sharing unfinished work. Run clqn check to see who is`);
   if (found.length > 1)
     throw new Error(
-      `${who} has several. Choose one:\n${found.map((mate) => `  clqn take ${mate.name}/${mate.id}  ${mate.label}, ${ago(mate.updatedAt)}`).join('\n')}`,
+      `${who} has several. Choose one:\n${found.map((mate) => `  clqn ${command} ${mate.name}/${mate.id}  ${mate.label}, ${ago(mate.updatedAt)}`).join('\n')}`,
     );
-  const [mate] = found;
+  return found[0]!;
+}
+
+// Shows a teammate's changes without anyone having to put a file name into a shell command.
+async function showDiff(who: string, options: { all?: boolean }, output: Output) {
+  const work = await sharingWorkspace('.');
+  if (!work) throw new Error('This clone is not sharing unfinished work yet. Turn it on with clqn share on');
+  // Only the file names matter here, so nothing is built.
+  const { files: mine } = await checkCollisions({ ...work, build: undefined }, { maxFetchAge: 10_000 });
+  const mate = await pickMate(work, who, 'diff');
+  const range = `refs/remotes/origin/${work.base}...${mate.commit}`;
+  const theirs = await gitFields(work.root, ['diff', '--name-only', '--no-renames', '-z', range]);
+  const files = options.all ? theirs : theirs.filter((file) => mine.includes(file));
+  const diff = files.length
+    ? await git(work.root, [
+        '--literal-pathspecs',
+        'diff',
+        '--no-color',
+        '--no-ext-diff',
+        '--no-textconv',
+        range,
+        ...(options.all ? [] : ['--', ...files]),
+      ])
+    : '';
+  output(
+    { name: mate.name, label: mate.label, files, diff },
+    diff || `You and ${mateLabel(mate)} are not changing the same files. Add --all to see everything they changed.`,
+  );
+}
+
+async function take(who: string, options: { path?: string }, output: Output) {
+  const work = await workspace('.');
+  await fetchMates(work);
+  const mate = await pickMate(work, who, 'take');
   const main = dirname(work.commonDir);
-  const path = await unusedPath(options.path ?? join(dirname(main), `${basename(main)}-${mate!.name}`));
+  const path = await unusedPath(options.path ?? join(dirname(main), `${basename(main)}-${mate.name}`));
   if (inside(path, await realpath(work.root))) throw new Error('Choose a folder outside this checkout');
   const branches = new Set(
     (await git(work.root, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])).split('\n'),
   );
-  let branch = `take/${mate!.name}`;
-  for (let suffix = 2; branches.has(branch); suffix++) branch = `take/${mate!.name}-${suffix}`;
-  await git(work.root, ['worktree', 'add', '--no-track', '-b', branch, path, mate!.commit]);
+  let branch = `take/${mate.name}`;
+  for (let suffix = 2; branches.has(branch); suffix++) branch = `take/${mate.name}-${suffix}`;
+  await git(work.root, ['worktree', 'add', '--no-track', '-b', branch, path, mate.commit]);
   output(
-    { path, branch, commit: mate!.commit, name: mate!.name, label: mate!.label },
-    `Opened ${mateLabel(mate!)} in ${path}\nBranch ${branch} has their work from ${ago(mate!.updatedAt)} as one commit. New files they have not added are missing.\nTell ${mate!.name} you are taking over; their copy is unchanged.`,
+    { path, branch, commit: mate.commit, name: mate.name, label: mate.label },
+    `Opened ${mateLabel(mate)} in ${path}\nBranch ${branch} has their work from ${ago(mate.updatedAt)} as one commit. New files they have not added are missing.\nTell ${mate.name} you are taking over; their copy is unchanged.`,
   );
 }
 
@@ -192,7 +235,9 @@ export function addCollisionCommands(program: Command, output: Output, plugin = 
   choices(share.command('terms'))
     .description('Show what turning sharing on would upload and run, without changing anything')
     .action(async (options: ShareOptions) => {
-      const { name, build, terms, code } = await shareTerms(options, plugin);
+      const offer = await makeOffer(options.path, { ...options, plugin });
+      const { name, build, terms } = offer;
+      const code = await printableAgreement(offer);
       output({ name, build: build || null, terms, code }, `${terms}\nTo agree: clqn share on --agree ${code}`);
     });
   choices(share.command('on'))
@@ -211,6 +256,12 @@ export function addCollisionCommands(program: Command, output: Output, plugin = 
         ['Stopped sharing and removed your unfinished work from origin.', ...notes].join('\n'),
       );
     });
+
+  program
+    .command('diff <teammate>')
+    .description('Show a teammate’s unfinished changes to the files you are both changing')
+    .option('--all', 'show all of their changes')
+    .action((who: string, options: { all?: boolean }) => showDiff(who, options, output));
 
   program
     .command('take <teammate>')

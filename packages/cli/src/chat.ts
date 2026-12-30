@@ -49,6 +49,7 @@ import { type LandingFrame, type LandingView, openLinkAt } from './landing.js';
 import { metricsFrame } from './metrics-view.js';
 import { chatMerger, chatPullRequests, pullRequestKey, pullRequestsFrame } from './pull-requests.js';
 import { leftoverNotice } from './setup.js';
+import type { Offer } from './sharing.js';
 import { mouseReportReader, terminalSizeNotice, terminalText } from './terminal.js';
 import { parseWorkerModels, type WorkerModel } from './worker-models.js';
 
@@ -172,7 +173,7 @@ export async function runChat(
   let metrics: { window: ChatMetricsWindow; data?: ChatMetrics; at: number } | undefined;
   let reviews: { selected?: string } | undefined;
   // What turning on collision warnings would share, while the member decides.
-  let sharing: { terms: string; readable: boolean } | undefined;
+  let sharing: { offer: Offer; readable: boolean } | undefined;
   // The running task whose stop waits for y/n, and where the sidebar's Stop labels were last drawn.
   let stopping: ChatRun | undefined;
   let stopTargets: StopTarget[] = [];
@@ -352,7 +353,7 @@ export async function runChat(
         notice,
       });
     if (sharing) {
-      const page = sharingFrame({ columns: columns(), rows: rows(), color, terms: sharing.terms });
+      const page = sharingFrame({ columns: columns(), rows: rows(), color, terms: sharing.offer.terms });
       sharing.readable = page.readable;
       pageLinks = [];
       frame = page;
@@ -687,19 +688,19 @@ export async function runChat(
   }
 
   // Turning on shows the terms first. The answer comes from sharingKey.
-  async function toggleCollisions(agreed = false) {
+  async function toggleCollisions(agreed?: Offer) {
     const collisions = options?.collisions;
     const on = collisions?.enabled();
     if (busy || !collisions || on === undefined || columns() < 28 || rows() < 12) return;
     busy = true;
     try {
       if (!on && !agreed) {
-        sharing = { terms: await collisions.terms(), readable: false };
+        sharing = { offer: await collisions.offer(), readable: false };
         return;
       }
       notice = on ? 'Turning collisions off…' : 'Turning collisions on…';
       draw();
-      notice = await collisions.set(!on);
+      notice = on ? await collisions.turnOff() : await collisions.turnOn(agreed!);
     } catch (error) {
       notice = help(error);
     } finally {
@@ -973,11 +974,12 @@ export async function runChat(
   }
 
   function sharingKey(text: string, key: Key) {
-    const readable = sharing?.readable;
+    if (!sharing) return;
+    const { offer, readable } = sharing;
     if (key.name === 'escape' || /^n$/i.test(text)) sharing = undefined;
     else if (!key.ctrl && !key.meta && /^y$/i.test(text) && readable) {
       sharing = undefined;
-      void toggleCollisions(true);
+      void toggleCollisions(offer);
     }
   }
 

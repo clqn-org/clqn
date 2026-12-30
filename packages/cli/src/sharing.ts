@@ -2,6 +2,7 @@ import { setAgentHooks } from './agent-hooks.js';
 import { type BuildResult, buildTree, detectBuild } from './collision-build.js';
 import {
   canShare,
+  consentPath,
   mateName,
   sharingDeclined,
   turnSharingOff,
@@ -17,8 +18,17 @@ import type { Choose, Print } from './setup.js';
 export const chosenBuild = async (work: Workspace): Promise<string | false | undefined> =>
   work.textOnly ? false : (work.build ?? (await detectBuild(work.root)));
 
+interface OfferOptions {
+  name?: string | undefined;
+  build?: string | false | undefined;
+  hooks?: boolean | undefined;
+  // The plugin has no clqn workers and brings its own hooks.
+  plugin?: boolean | undefined;
+  fallbackName?: string | undefined;
+}
+
 // Everything a member agrees to when they turn sharing on. Must be fully readable before a yes counts.
-export async function sharingTerms(work: Workspace, build: string | false | undefined, hooks = true): Promise<string> {
+async function sharingTerms(work: Workspace, name: string, build: string | false | undefined, options: OfferOptions) {
   const url = redactOutput(await git(work.root, ['remote', 'get-url', 'origin']));
   const slug = await localRepository(work.root).then(
     ({ repository }) => repository,
@@ -33,13 +43,40 @@ export async function sharingTerms(work: Workspace, build: string | false | unde
     visibility === 'PUBLIC'
       ? `${slug} is PUBLIC, so anyone on the internet can read them`
       : `everyone who can read ${slug ?? url} can read them`;
+  const workers = options.plugin ? '' : ", except in clqn workers' task folders";
   return [
-    `Your unfinished changes to tracked files are uploaded to a hidden ref on origin; ${readers}. New files stay here until you git add them.`,
+    `Teammates see you as "${name}". Your unfinished changes to tracked files are uploaded to a hidden ref on origin; ${readers}. New files stay here until you git add them${workers}.`,
     build && `To find work that breaks together, "${build}" runs on teammates' unfinished code on this machine.`,
-    `${hooks ? 'Claude Code and Codex get hooks in this clone that warn them. ' : ''}Names of files being changed go to your team's agents and their model providers.`,
+    `${options.hooks === false || options.plugin ? '' : 'Claude Code and Codex get hooks in this clone that warn them. '}Your team's agents, and so their model providers, see the names of files being changed and lines that collide.`,
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+// What a member is asked to agree to, with exactly the settings that a yes turns on.
+export interface Offer {
+  project: string;
+  options: OfferOptions;
+  work: Workspace;
+  name: string;
+  build: string | false | undefined;
+  terms: string;
+}
+
+export async function makeOffer(project: string, options: OfferOptions = {}): Promise<Offer> {
+  const work = await workspace(project);
+  const name = options.name === undefined ? await defaultName(work, options.fallbackName) : mateName(options.name);
+  if (!name) throw new Error('Choose the name teammates will see: clqn share on --name <name>');
+  const build = options.build ?? (await chosenBuild(work));
+  return { project, options, work, name, build, terms: await sharingTerms(work, name, build, options) };
+}
+
+// Turns on what was agreed to. Refuses when anything it said has changed since, such as origin or the build command.
+export async function acceptOffer(offer: Offer, runtimes?: () => Promise<Runtime[]>): Promise<Enabled> {
+  const { project, options, name, build, terms } = offer;
+  const now = await makeOffer(project, options);
+  if (now.terms !== terms) throw new Error('What would be shared has changed. Read the terms again before agreeing');
+  return enableSharing(now.work, { name, build, hooks: options.hooks !== false && !options.plugin, runtimes });
 }
 
 export const defaultName = async (work: Workspace, fallback = '') =>
@@ -75,7 +112,8 @@ export async function enableSharing(
   const prove = async () => {
     if (!build) return undefined;
     const base = await git(work.root, ['rev-parse', `refs/remotes/origin/${work.base}^{tree}`]);
-    return buildTree({ root: work.root, commonDir: work.commonDir, command: build }, base, controller.signal);
+    const target = { root: work.root, commonDir: work.commonDir, command: build, consent: consentPath(work) };
+    return buildTree(target, base, controller.signal);
   };
   const proof = prove();
   // Callers that do not wait for the result still must not crash on it.
@@ -111,10 +149,9 @@ export async function offerSharing(input: {
   const { project, choose, print, readable = () => true, fallbackName, runtimes } = input;
   const work = await workspace(project).catch(() => undefined);
   if (!work || work.name || work.asked || !(await canShare(work).catch(() => false))) return undefined;
-  const name = await defaultName(work, fallbackName);
-  if (!name) return undefined;
-  const build = await chosenBuild(work);
-  const question = `Catch collisions with teammates before anyone commits?\n${await sharingTerms(work, build)}`;
+  if (!(await defaultName(work, fallbackName))) return undefined;
+  const offer = await makeOffer(project, { fallbackName });
+  const question = `Catch collisions with teammates before anyone commits?\n${offer.terms}`;
   const choices = ['Yes', 'No'];
   const later = () => print('Enlarge the terminal to read about collision warnings, or turn them on with Ctrl+S.');
   // Not an answer, so it is asked again another time.
@@ -126,8 +163,8 @@ export async function offerSharing(input: {
   }
   if (!readable(question, choices)) return later() as undefined;
   try {
-    const enabled = await enableSharing(work, { name, build, runtimes });
-    print([`Sharing unfinished work as ${name}.`, ...enabled.notes].join('\n'));
+    const enabled = await acceptOffer(offer, runtimes);
+    print([`Sharing unfinished work as ${offer.name}.`, ...enabled.notes].join('\n'));
     return enabled;
   } catch (error) {
     // The chat works without this, so a failure never blocks it. Say what is true now, not what was intended.

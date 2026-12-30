@@ -1,17 +1,18 @@
 import { type CollisionWatch, watchCollisions } from './collision-watch.js';
 import { type Unfinished, unfinishedWork, workspace } from './collisions.js';
 import { comparePullRequests, type OpenRequest, type RequestResult } from './pull-request-collisions.js';
-import { chosenBuild, defaultName, disableSharing, type Enabled, enableSharing, sharingTerms } from './sharing.js';
+import { acceptOffer, disableSharing, type Enabled, makeOffer, type Offer } from './sharing.js';
 
 // What one open chat knows about everyone's unfinished work: the project checkout's own collisions, who is changing
 // what, and which pull requests cannot be merged together.
 export interface ChatCollisions {
   // Undefined until known, and outside a clone that can be compared.
   enabled(): boolean | undefined;
-  // What turning it on would do, to show before asking.
-  terms(): Promise<string>;
-  // Resolves with a short notice.
-  set(on: boolean): Promise<string>;
+  // What turning it on would do, to show before asking. A yes to it goes to turnOn unchanged.
+  offer(): Promise<Offer>;
+  // Both resolve with a short notice.
+  turnOn(offer: Offer): Promise<string>;
+  turnOff(): Promise<string>;
   status(): string | undefined;
   unfinished(): Unfinished[];
   // Starts comparing open pull requests in this order, at most once a minute unless they change.
@@ -78,31 +79,31 @@ export function chatCollisions(options: {
   }
   if (options.enabled) prove(options.enabled);
 
+  async function change(apply: () => Promise<string[]>) {
+    endConsent();
+    try {
+      return (await apply()).join(' · ');
+    } finally {
+      await readEnabled();
+      void watch.refresh();
+    }
+  }
+
   return {
     enabled: () => enabled,
-    async terms() {
-      const work = await workspace(project);
-      return sharingTerms(work, await chosenBuild(work));
-    },
-    async set(on) {
-      endConsent();
-      try {
-        const work = await workspace(project);
-        if (!on) {
-          const notes = await disableSharing(work);
-          return ['Collisions off · your unfinished work was removed from origin', ...notes].join(' · ');
-        }
-        const name = await defaultName(work, options.fallbackName);
-        if (!name) throw new Error('Choose a name first: clqn share on --name <name>');
-        const result = await enableSharing(work, { name, build: await chosenBuild(work) });
+    offer: () => makeOffer(project, { fallbackName: options.fallbackName }),
+    turnOn: (offer) =>
+      change(async () => {
+        const result = await acceptOffer(offer);
         if (stopped) result.cancel();
         else prove(result);
-        return [`Collisions on · sharing as ${name}`, ...result.notes].join(' · ');
-      } finally {
-        await readEnabled();
-        void watch.refresh();
-      }
-    },
+        return [`Collisions on · sharing as ${offer.name}`, ...result.notes];
+      }),
+    turnOff: () =>
+      change(async () => [
+        'Collisions off · your unfinished work was removed from origin',
+        ...(await disableSharing(await workspace(project))),
+      ]),
     status: () => (enabled === false ? undefined : (watch.status() ?? problem)),
     unfinished: () => (enabled === false ? [] : unfinishedWork(watch.latest())),
     compare(requests) {
