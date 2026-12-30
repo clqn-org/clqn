@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { copyFile, lstat, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { breaksTogether } from './collision-build.js';
-import { defaultBranch, git, gitResult } from './git.js';
+import { defaultBranch, git, gitFields, gitResult } from './git.js';
 import { clip, plain } from './text.js';
 
 // Finds collisions between unfinished work on different machines. Each clone that opts in keeps a snapshot of its
@@ -126,7 +127,7 @@ const identity = (name: string, date?: string) => ({
   ...(date ? { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } : {}),
 });
 
-const lines = (text: string, separator = '\n') => text.split(separator).filter(Boolean);
+const lines = (text: string) => text.split('\n').filter(Boolean);
 
 // Commits already on origin that this work builds on. Using them as parents keeps local commit history, which may
 // hold something removed since, out of the snapshot: only the final files are shared.
@@ -161,10 +162,7 @@ async function snapshot(work: Workspace, signal?: AbortSignal): Promise<Snapshot
     });
     await git(work.root, ['add', '--update', '--', '.'], signal, options);
     const shared = await git(work.root, ['write-tree'], signal, options);
-    const found = lines(
-      await git(work.root, ['ls-files', '--others', '--exclude-standard', '-z'], signal, options),
-      '\0',
-    );
+    const found = await gitFields(work.root, ['ls-files', '--others', '--exclude-standard', '-z'], signal, options);
     const sizes = await Promise.all(
       // Git lists a nested repository or worktree as a directory. Its files are not part of this work.
       found.map(async (path) =>
@@ -173,7 +171,8 @@ async function snapshot(work: Workspace, signal?: AbortSignal): Promise<Snapshot
     );
     const unshared = found.filter((_, index) => sizes[index]?.isFile() && sizes[index].size <= largestNewFile);
     if (!unshared.length) return { shared, local: shared, unshared };
-    await git(work.root, ['update-index', '--add', '-z', '--stdin'], signal, {
+    // Unlike update-index, add refuses ignored files, whatever the list says.
+    await git(work.root, ['--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'], signal, {
       ...options,
       input: `${unshared.join('\0')}\0`,
     });
@@ -202,7 +201,7 @@ async function merge(work: Workspace, ours: string, theirs: string, signal?: Abo
     signal,
     { allow: [1] },
   );
-  const [tree, ...files] = lines(stdout, '\0');
+  const [tree, ...files] = stdout.split('\0').filter(Boolean);
   if (!tree || !shaPattern.test(tree)) throw new Error('Git could not test the merge');
   return { tree, conflict: code === 1, files: [...new Set(files)] };
 }
@@ -215,8 +214,8 @@ async function landed(work: Workspace, base: string, baseTree: string, commit: s
 
 const treeOf = (work: Workspace, commit: string, signal?: AbortSignal) =>
   git(work.root, ['rev-parse', '--verify', `${commit}^{tree}`], signal);
-const changedFiles = async (work: Workspace, base: string, commit: string, signal?: AbortSignal) =>
-  lines(await git(work.root, ['diff', '--name-only', '--no-renames', '-z', `${base}...${commit}`], signal), '\0');
+const changedFiles = (work: Workspace, base: string, commit: string, signal?: AbortSignal) =>
+  gitFields(work.root, ['diff', '--name-only', '--no-renames', '-z', `${base}...${commit}`], signal);
 
 interface Entry {
   ref: string;
@@ -312,12 +311,14 @@ export async function checkCollisions(work: Workspace, options: CheckOptions = {
     result.files = await changedFiles(work, base, commit, signal);
     const shared = options.includeNew ? files.local : files.shared;
     if (!options.includeNew) result.unshared = files.unshared;
-    try {
-      await share(work, shared, parents, options.label, signal);
-    } catch {
-      signal?.throwIfAborted();
-      result.notes.push('Could not share your work with origin. Teammates may see an older version');
-    }
+    if (!(await oneDestination(work, signal))) result.notes.push(`${elsewhere}, so your work was not shared`);
+    else
+      try {
+        await exclusively(work, () => share(work, shared, parents, options.label, signal), signal);
+      } catch {
+        signal?.throwIfAborted();
+        result.notes.push('Could not share your work with origin. Teammates may see an older version');
+      }
     mine = { commit, tree: files.local };
   }
   try {
@@ -362,7 +363,13 @@ export async function checkCollisions(work: Workspace, options: CheckOptions = {
     }
     if (!work.build) continue;
     const theirs = await treeOf(work, mate.commit, signal);
-    const theirFiles = mate === main ? await changedFiles(work, mine.commit, baseCommit, signal) : (mate as Mate).files;
+    // Everything the merge would bring into a build here, plus what the teammate changed when built alone.
+    const introduced = await gitFields(
+      work.root,
+      ['diff', '--name-only', '--no-renames', '-z', mine.tree, merged.tree],
+      signal,
+    );
+    const theirFiles = [...introduced, ...(mate === main ? [] : (mate as Mate).files)];
     const broken = await breaksTogether(
       { root: work.root, commonDir: work.commonDir, command: work.build },
       { mine: mine.tree, theirs, combined: merged.tree, theirFiles, theirName: mate.name },
@@ -375,8 +382,63 @@ export async function checkCollisions(work: Workspace, options: CheckOptions = {
   return result;
 }
 
+const elsewhere = 'origin pushes to a different repository than it fetches from';
+// The same repository over HTTPS and SSH, for example. Anything unusual counts as different.
+const address = (url: string) => {
+  const ssh = url.includes('://') ? null : url.match(/^(?:[^@/]+@)?([^/:]{2,}):(.+)$/);
+  const full = ssh ? `${ssh[1]}/${ssh[2]}` : url.replace(/^[a-z][a-z0-9+.-]*:\/\/(?:[^/@]*@)?/i, '');
+  return full.replace(/(\.git)?\/*$/i, '');
+};
+// Snapshots build on commits the fetch side already has. Pushed elsewhere, those commits and their history would
+// go along, to a repository other people may be able to read.
+async function oneDestination(work: Workspace, signal?: AbortSignal): Promise<boolean> {
+  const urls = [
+    ...lines(await git(work.root, ['remote', 'get-url', '--all', 'origin'], signal)),
+    ...lines(await git(work.root, ['remote', 'get-url', '--push', '--all', 'origin'], signal)),
+  ];
+  return urls.length === 2 && address(urls[0]!) === address(urls[1]!);
+}
+
+const lockWait = 3 * 60 * 1000;
+
+// One process of this clone at a time changes what is shared, so turning sharing off cannot be undone by a check
+// that was already running.
+async function exclusively<T>(work: Workspace, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const lock = join(work.commonDir, 'clqn.lock');
+  const deadline = Date.now() + lockWait;
+  for (;;) {
+    try {
+      await writeFile(lock, String(process.pid), { flag: 'wx' });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    const owner = Number(await readFile(lock, 'utf8').catch(() => ''));
+    if (owner && !running(owner)) await rm(lock, { force: true });
+    else if (Date.now() > deadline)
+      throw new Error(`Another clqn process is still sharing this clone. If none is running, delete ${lock}`);
+    else await delay(100, undefined, { signal });
+  }
+  try {
+    return await task();
+  } finally {
+    await rm(lock, { force: true });
+  }
+}
+const running = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
 // Publishes this worktree's snapshot, or withdraws it once there is nothing unfinished left.
 async function share(work: Workspace, tree: string, parents: string[], label?: string, signal?: AbortSignal) {
+  // Sharing may have been turned off or renamed since this check started.
+  const now = await settings(work.root, signal);
+  if (now.get('clqn.name') !== work.name || now.get('clqn.clone') !== work.clone) return;
   const ref = ownRef(work);
   const current = (await entries(work, signal)).find((entry) => entry.ref === ref);
   const probe = await commitTree(work, tree, parents, 'local', '@0 +0000', signal);
@@ -396,16 +458,11 @@ async function share(work: Workspace, tree: string, parents: string[], label?: s
   }
   const branch =
     label ??
-    (await gitResult(work.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], signal, { allow: [1] })).stdout;
+    (await gitResult(work.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], signal, { allow: [1] })).stdout.trim();
   const commit = await commitTree(work, tree, parents, clip(plain(branch || 'detached'), 80), undefined, signal);
   await push(work, [`+${commit}:${ref}`], signal);
   // Other worktrees of this clone see it without waiting for a fetch.
   await git(work.root, ['update-ref', ref, commit], signal);
-}
-
-// Whether teammates can read back what this worktree shared. False when origin pushes and fetches differ.
-export async function shareIsVisible(work: Workspace): Promise<boolean> {
-  return Boolean(await git(work.root, ['ls-remote', 'origin', ownRef(work)]));
 }
 
 const supported = async (root: string) => {
@@ -415,13 +472,17 @@ const supported = async (root: string) => {
 
 export async function turnSharingOn(work: Workspace, name: string, build: string | undefined): Promise<Workspace> {
   if (!(await supported(work.root))) throw new Error('Update Git to 2.38 or newer to check for collisions');
+  if (!(await oneDestination(work))) throw new Error(`Cannot share: ${elsewhere}`);
   const clone = work.clone ?? randomBytes(4).toString('hex');
-  // Withdraw snapshots shared under an earlier name, so teammates do not see this work twice.
-  if (work.name && work.name !== name) await withdraw(work);
-  const values = { base: work.base, clone, build: build ?? '', name };
-  // Builds that failed under an earlier setup get another try.
-  await rm(join(work.commonDir, 'clqn', 'builds.json'), { force: true });
-  for (const [key, value] of Object.entries(values)) await git(work.root, ['config', '--local', `clqn.${key}`, value]);
+  await exclusively(work, async () => {
+    // Withdraw snapshots shared under an earlier name, so teammates do not see this work twice.
+    if (work.name && work.name !== name) await withdraw(work);
+    const values = { base: work.base, clone, build: build ?? '', name };
+    // Builds that failed under an earlier setup get another try.
+    await rm(join(work.commonDir, 'clqn', 'builds.json'), { force: true });
+    for (const [key, value] of Object.entries(values))
+      await git(work.root, ['config', '--local', `clqn.${key}`, value]);
+  });
   return { ...work, name, clone, build };
 }
 
@@ -440,7 +501,8 @@ async function withdraw(work: Workspace) {
 export async function turnSharingOff(work: Workspace): Promise<void> {
   if (work.name) await git(work.root, ['config', '--local', '--unset-all', 'clqn.name']);
   try {
-    await withdraw(work);
+    // Waits for a check that is already uploading, then removes what it shared.
+    await exclusively(work, () => withdraw(work));
   } catch {
     throw new Error('Sharing is off, but your last snapshot is still on origin. Run clqn share off again when online');
   }

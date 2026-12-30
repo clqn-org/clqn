@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +21,8 @@ import { exists, git, sharedRepository } from './shared-repository.js';
 
 const execute = promisify(execFile);
 const cli = fileURLToPath(new URL('../src/index.ts', import.meta.url));
+// Keeps spaces at the edges of file names.
+const gitRaw = async (cwd: string, ...args: string[]) => (await execute('git', args, { cwd, encoding: 'utf8' })).stdout;
 const conflicts = (check: Check) => check.collisions.map(({ kind, with: { name }, files }) => ({ kind, name, files }));
 
 test('overlapping uncommitted edits are found without touching either checkout', async (t) => {
@@ -83,6 +85,41 @@ test('new files stay on this machine until they are added, and ignored files are
     'new.txt',
     'shared.txt',
   ]);
+});
+
+test('an ignored file stays private even when another name differs only by a space', async (t) => {
+  const f = await sharedRepository(t);
+  const alice = await f.person('alice');
+  await f.write(alice.root, { ' secret.env': 'harmless\n', 'secret.env': 'KEY=1\n' });
+  await checkCollisions(alice, { includeNew: true });
+  const ref = await f.shared();
+  assert.deepEqual((await gitRaw(f.remote, 'ls-tree', '-r', '--name-only', '-z', ref)).split('\0').filter(Boolean), [
+    ' secret.env',
+    '.gitignore',
+    'shared.txt',
+  ]);
+  await assert.rejects(git(f.remote, 'cat-file', '-e', await git(alice.root, 'hash-object', 'secret.env')));
+});
+
+test('nothing is shared when origin pushes somewhere else', async (t) => {
+  const f = await sharedRepository(t);
+  const fork = join(f.root, 'fork.git');
+  await git(f.root, 'init', '--bare', fork);
+  const alice = await f.person('alice');
+  await f.write(alice.root, { 'shared.txt': 'ALICE\ntwo\nthree\n' });
+  await git(alice.root, 'remote', 'set-url', '--push', 'origin', fork);
+  const check = await checkCollisions(alice);
+  assert.match(check.notes.join(), /pushes to a different repository/);
+  assert.equal(await git(fork, 'for-each-ref'), '');
+  assert.equal(await f.shared(), '');
+  await assert.rejects(turnSharingOn(alice, 'alice', undefined), /pushes to a different repository/);
+
+  // HTTPS for fetching and SSH for pushing is still one repository.
+  await git(alice.root, 'remote', 'set-url', 'origin', 'https://github.com/owner/project.git');
+  await git(alice.root, 'remote', 'set-url', '--push', 'origin', 'git@github.com:owner/project.git');
+  await turnSharingOn(alice, 'alice', undefined);
+  await git(alice.root, 'remote', 'set-url', '--push', 'origin', 'git@github.com:someone/project.git');
+  await assert.rejects(turnSharingOn(alice, 'alice', undefined), /pushes to a different repository/);
 });
 
 test('unpushed commits are flattened, so something committed and then removed is not uploaded', async (t) => {
@@ -277,8 +314,27 @@ test('a teammate who changes what a build runs or installs never gets it run her
   await f.write(bob.root, caller);
   const { collisions, notes } = await checkCollisions(bob);
   assert.deepEqual(collisions, []);
-  assert.match(notes.join(), /alice changed build settings or dependencies/);
+  assert.match(notes.join(), /alice brings changed build settings or dependencies/);
   assert.equal(await exists(marker), false);
+});
+
+test('build settings that arrive through a newer base branch are not built either', async (t) => {
+  const f = await sharedRepository(t, project);
+  const bob = await f.person('bob', 'node check.mjs');
+  await f.write(bob.root, caller);
+  await f.write(f.seed, { 'package.json': '{ "private": true, "dependencies": { "new": "1.0.0" } }\n' });
+  await git(f.seed, 'commit', '-am', 'add a dependency');
+  await git(f.seed, 'push', 'origin', 'HEAD:main');
+  // Alice starts from the newer branch and does not change package.json herself.
+  const alice = await f.person('alice');
+  await f.write(alice.root, { 'use-ann.mjs': 'export {};\n' });
+  await checkCollisions(alice);
+  const { collisions, notes, mates } = await checkCollisions(bob);
+  assert.deepEqual(mates[0]?.files, ['use-ann.mjs']);
+  assert.deepEqual(collisions, []);
+  assert.match(notes.join(), /origin\/main brings changed build settings/);
+  assert.match(notes.join(), /alice brings changed build settings/);
+  assert.equal(await exists(join(bob.commonDir, 'clqn', 'builds.json')), false, 'nothing was built');
 });
 
 test('builds run without credentials and use the copy of workspace packages, even from a linked worktree', async (t) => {
@@ -286,7 +342,7 @@ test('builds run without credentials and use the copy of workspace packages, eve
     'packages/lib/package.json': '{ "name": "lib", "type": "module", "exports": "./index.js" }\n',
     'packages/lib/index.js': 'export const version = "committed";\n',
     'check.mjs':
-      'import { version } from "lib";\nimport { installed } from "dependency";\nconst leaked = ["GITHUB_TOKEN", "OPENAI_API_KEY", "CLQN_TOKEN"].filter((name) => process.env[name]);\nif (leaked.length || !installed) throw new Error("leaked " + leaked.join());\nif (version !== "committed") throw new Error("cannot use " + version);\n',
+      'import { version } from "lib";\nimport { installed } from "dependency";\nconst leaked = ["GITHUB_TOKEN", "DATABASE_URL", "AWS_ACCESS_KEY_ID", "CLQN_TOKEN"].filter((name) => process.env[name]);\nif (leaked.length || !installed) throw new Error("leaked " + leaked.join());\nif (version !== "committed") throw new Error("cannot use " + version);\n',
   });
   const alice = await f.person('alice', 'node check.mjs');
   await f.write(alice.root, {
@@ -294,16 +350,22 @@ test('builds run without credentials and use the copy of workspace packages, eve
     'node_modules/dependency/index.js': 'export const installed = true;\n',
   });
   await symlink(join(alice.root, 'packages', 'lib'), join(alice.root, 'node_modules', 'lib'), 'junction');
-  Object.assign(process.env, { GITHUB_TOKEN: 'x', OPENAI_API_KEY: 'x', CLQN_TOKEN: 'x' });
+  Object.assign(process.env, { GITHUB_TOKEN: 'x', DATABASE_URL: 'x', AWS_ACCESS_KEY_ID: 'x', CLQN_TOKEN: 'x' });
   const tree = await git(alice.root, 'rev-parse', 'HEAD^{tree}');
   // The live checkout has moved on. The build must see the tree it was asked about.
   await f.write(alice.root, { 'packages/lib/index.js': 'export const version = "live";\n' });
   const task = join(f.root, 'task');
   await git(alice.root, 'worktree', 'add', '-b', 'task', task);
   const target = { root: task, commonDir: alice.commonDir, command: 'node check.mjs' };
+  // Left by a build that was interrupted, with a link to something that must survive.
+  const leftover = join(alice.commonDir, 'clqn', 'build-00000000');
+  await mkdir(leftover, { recursive: true });
+  await symlink(join(alice.root, 'packages'), join(leftover, 'packages'), 'junction');
+  await utimes(leftover, new Date(0), new Date(0));
   assert.deepEqual(await buildTree(target, tree), { ok: true, output: '' });
   assert.ok(await exists(join(alice.root, 'node_modules', 'dependency', 'index.js')), 'installed packages survive');
   assert.ok(await exists(join(alice.root, 'packages', 'lib', 'index.js')), 'linked packages survive');
+  assert.equal(await exists(leftover), false);
 
   await git(alice.root, 'add', 'packages');
   const broken = await buildTree(target, await git(alice.root, 'write-tree'));
@@ -340,6 +402,28 @@ test('turning sharing off removes every snapshot this clone made and nobody else
   assert.equal(await sharingWorkspace(alice.root), undefined);
   assert.equal(await git(alice.root, 'for-each-ref', 'refs/clqn'), '');
   assert.equal(await readFile(join(alice.root, 'shared.txt'), 'utf8'), 'alice\n');
+});
+
+test('a check already running cannot share again after sharing is turned off', async (t) => {
+  const f = await sharedRepository(t);
+  const alice = await f.person('alice');
+  await f.write(alice.root, { 'shared.txt': 'ALICE\ntwo\nthree\n' });
+  await checkCollisions(alice);
+  await Promise.all([
+    checkCollisions(alice, { label: 'started before' }),
+    turnSharingOff(alice),
+    checkCollisions(alice, { label: 'started during' }).catch(() => undefined),
+  ]);
+  assert.equal(await f.shared(), '');
+  await checkCollisions(alice).catch(() => undefined);
+  assert.equal(await f.shared(), '', 'settings read earlier do not count');
+  assert.equal(await exists(join(alice.commonDir, 'clqn.lock')), false);
+
+  // A process that was killed does not block the next one.
+  await turnSharingOn(alice, 'alice', undefined);
+  await writeFile(join(alice.commonDir, 'clqn.lock'), '999999999');
+  await checkCollisions(alice);
+  assert.match(await f.shared(), /alice/);
 });
 
 test('names become safe ref components', () => {

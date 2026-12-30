@@ -11,8 +11,10 @@ import {
 export interface CollisionWatch {
   // One line for the chat's status bar.
   status(): string | undefined;
-  // A warning this worker has not had yet. With fresh, compares its latest files first.
-  next(fresh: boolean): Promise<string | undefined>;
+  // Compares the latest files.
+  refresh(): Promise<void>;
+  // A warning this worker has not had yet.
+  next(): string | undefined;
   // Marks the last warning from next as delivered, so it is not repeated.
   sent(): void;
   stop(): void;
@@ -80,13 +82,14 @@ export function watchCollisions(options: WatchOptions): CollisionWatch {
 
   return {
     status: () => latest && collisionSummary(latest.collisions),
-    async next(fresh) {
+    async refresh() {
+      if (signal.aborted || warnings >= warningLimit) return;
+      // A check already running may have read the files before the last edit.
+      await running;
+      await start();
+    },
+    next() {
       if (warnings >= warningLimit) return undefined;
-      if (fresh && !signal.aborted) {
-        // A check already running may have read the files before the last edit.
-        await running;
-        await start();
-      }
       offered = (latest?.collisions ?? []).filter((collision) =>
         collisionKeys(collision).some((key) => !told.has(key)),
       );

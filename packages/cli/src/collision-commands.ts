@@ -12,7 +12,6 @@ import {
   findMates,
   mateLabel,
   mateName,
-  shareIsVisible,
   sharingWorkspace,
   turnSharingOff,
   turnSharingOn,
@@ -20,6 +19,7 @@ import {
   workspace,
 } from './collisions.js';
 import { command, git, inside, localRepository, redactOutput, unusedPath } from './git.js';
+import { plain } from './text.js';
 
 type Output = (value: unknown, human: string) => void;
 
@@ -40,14 +40,14 @@ export function describeCheck(check: Check): string {
   ];
   if (check.unshared.length)
     lines.push(
-      `  ${count(check.unshared.length, 'new file')} compared here but not shared. git add to share: ${check.unshared.slice(0, 5).join(', ')}${check.unshared.length > 5 ? '…' : ''}`,
+      `  ${count(check.unshared.length, 'new file')} compared here but not shared. git add to share: ${plain(check.unshared.slice(0, 5).join(', '))}${check.unshared.length > 5 ? '…' : ''}`,
     );
   const found = (ref: string) =>
     check.collisions
       .filter((collision) => collision.with.ref === ref)
       .map(({ kind, files, output }) =>
         kind === 'conflict'
-          ? `  Conflict in ${files.join(', ')}`
+          ? `  Conflict in ${plain(files.join(', '))}`
           : `  Each builds alone, but not together:\n${indent(output ?? '')}`,
       );
   const main = `origin/${check.base}`;
@@ -105,8 +105,6 @@ async function turnOn(
   const work = await turnSharingOn(current, name, build);
   const notes = options.hooks ? await setAgentHooks(work, await installedRuntimes(), true) : [];
   const check = await checkCollisions(work);
-  if (check.files.length && !check.notes.length && !(await shareIsVisible(work)))
-    notes.push('Teammates may not see your work: origin pushes to a different repository than it fetches from');
   if (build) {
     // Prove the command works in a clean copy now, instead of silently skipping every comparison later.
     const base = await git(work.root, ['rev-parse', `refs/remotes/origin/${work.base}^{tree}`]);

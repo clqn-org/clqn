@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { access, appendFile, mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { access, appendFile, lstat, mkdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { type Runtime, runtimeNames, runtimes } from './agent-session.js';
 import { checkCollisions, collisionKeys, collisionWarning, sharingWorkspace, type Workspace } from './collisions.js';
@@ -70,14 +70,16 @@ export async function setAgentHooks(work: Workspace, installed: Runtime[], on: b
       const kept = withoutOurs(groups);
       if (kept.length || !Array.isArray(groups)) next[event] = Array.isArray(groups) ? kept : groups;
     }
+    // Only touch a file to add clqn's hooks or to take them out again.
+    if (!on && JSON.stringify(next) === JSON.stringify(hooks)) continue;
+    const reason = await untouchable(root, files[runtime]);
+    if (reason) {
+      notes.push(
+        `${files[runtime]} ${reason}, so clqn left it alone${on ? '' : `. Remove "${marker}${runtime}" from it`}`,
+      );
+      continue;
+    }
     if (on) {
-      const tracked = await gitResult(root, ['ls-files', '--error-unmatch', '--', files[runtime]], undefined, {
-        allow: [1],
-      });
-      if (tracked.code === 0) {
-        notes.push(`${runtimeNames[runtime]} warnings off · ${files[runtime]} is committed, so clqn left it alone`);
-        continue;
-      }
       for (const [event, group] of Object.entries(entries(runtime)))
         next[event] = [...((next[event] as unknown[] | undefined) ?? []), group];
       await ignore(work, root, files[runtime]);
@@ -87,7 +89,10 @@ export async function setAgentHooks(work: Workspace, installed: Runtime[], on: b
     if (!Object.keys(result).length) await rm(path, { force: true });
     else {
       await mkdir(dirname(path), { recursive: true });
-      await writeFile(path, `${JSON.stringify(result, null, 2)}\n`);
+      // Replaced in one step, so an interruption cannot leave half a settings file.
+      const draft = `${path}.${randomUUID()}.tmp`;
+      await writeFile(draft, `${JSON.stringify(result, null, 2)}\n`);
+      await rename(draft, path);
     }
     if (on)
       notes.push(
@@ -97,6 +102,15 @@ export async function setAgentHooks(work: Workspace, installed: Runtime[], on: b
       );
   }
   return notes;
+}
+
+// Settings shared through Git or a link belong to more than this clone.
+async function untouchable(root: string, file: string): Promise<string | undefined> {
+  const tracked = await gitResult(root, ['ls-files', '--error-unmatch', '--', file], undefined, { allow: [1] });
+  if (tracked.code === 0) return 'is committed';
+  for (const path of [dirname(file), file])
+    if ((await lstat(join(root, path)).catch(() => undefined))?.isSymbolicLink()) return 'is a link';
+  return undefined;
 }
 
 // Keeps a personal settings file out of commits, through this clone's own exclude list.

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { agentHook, setAgentHooks } from '../src/agent-hooks.js';
@@ -88,27 +88,51 @@ const checked = (...collisions: Collision[]): Check => ({
   notes: [],
 });
 
+test('settings without clqn’s hooks, and linked ones, are never rewritten', async (t) => {
+  const f = await sharedRepository(t, { '.codex/hooks.json': '{}\n' });
+  const alice = await f.person('alice');
+  const shared = join(f.root, 'dotfiles');
+  await mkdir(shared);
+  await symlink(shared, join(alice.root, '.claude'), 'junction');
+  const compact = '{"model":"opus"}';
+  await f.write(shared, { 'settings.local.json': compact });
+  const notes = await setAgentHooks(alice, ['claude', 'codex'], true);
+  assert.match(notes.join('\n'), /settings\.local\.json is a link/);
+  await setAgentHooks(alice, [], false);
+  assert.equal(await readFile(join(shared, 'settings.local.json'), 'utf8'), compact);
+
+  const bob = await f.person('bob');
+  await f.write(bob.root, { '.claude/settings.local.json': compact });
+  await setAgentHooks(bob, [], false);
+  assert.equal(await readFile(join(bob.root, '.claude', 'settings.local.json'), 'utf8'), compact);
+  assert.equal(await readFile(join(alice.root, '.codex', 'hooks.json'), 'utf8'), '{}\n');
+});
+
 test('a watch repeats nothing already delivered and survives failed checks', async (t) => {
-  let next: () => Check | undefined = () => checked(collision('a.ts'));
-  const watch = watchCollisions({ cwd: '.', check: async () => next() });
+  let result: () => Check | undefined = () => checked(collision('a.ts'));
+  const watch = watchCollisions({ cwd: '.', check: async () => result() });
   t.after(() => watch.stop());
-  assert.match((await watch.next(true)) ?? '', /a\.ts/);
-  assert.match((await watch.next(false)) ?? '', /a\.ts/, 'offered again until it is delivered');
+  await watch.refresh();
+  assert.match(watch.next() ?? '', /a\.ts/);
+  assert.match(watch.next() ?? '', /a\.ts/, 'offered again until it is delivered');
   watch.sent();
-  assert.equal(await watch.next(true), undefined);
+  await watch.refresh();
+  assert.equal(watch.next(), undefined);
   assert.equal(watch.status(), 'Collides with bob (main) in a.ts');
-  next = () => checked(collision('a.ts'), collision('b.ts'));
-  const second = await watch.next(true);
-  assert.match(second ?? '', /b\.ts/);
-  assert.doesNotMatch(second ?? '', /a\.ts/);
+  result = () => checked(collision('a.ts'), collision('b.ts'));
+  await watch.refresh();
+  const second = watch.next() ?? '';
+  assert.match(second, /b\.ts/);
+  assert.doesNotMatch(second, /a\.ts/);
   watch.sent();
-  next = () => {
+  result = () => {
     throw new Error('offline');
   };
-  assert.equal(await watch.next(true), undefined);
+  await watch.refresh();
+  assert.equal(watch.next(), undefined);
   assert.equal(watch.status(), '2 collisions · run clqn check');
-  next = () => undefined;
-  assert.equal(await watch.next(true), undefined);
+  result = () => undefined;
+  await watch.refresh();
   assert.equal(watch.status(), undefined, 'sharing was turned off');
 });
 
@@ -117,10 +141,11 @@ test('a watch stops warning a worker that keeps running into new collisions', as
   const watch = watchCollisions({ cwd: '.', check: async () => checked(collision(`${index++}.ts`)) });
   t.after(() => watch.stop());
   let warnings = 0;
-  for (let attempt = 0; attempt < 10; attempt++)
-    if (await watch.next(true)) {
-      warnings++;
-      watch.sent();
-    }
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await watch.refresh();
+    if (!watch.next()) continue;
+    warnings++;
+    watch.sent();
+  }
   assert.equal(warnings, 5);
 });

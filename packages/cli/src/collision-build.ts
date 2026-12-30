@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, lstat, mkdir, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join, relative, sep } from 'node:path';
-import { git, inside } from './git.js';
+import { git, gitFields, inside } from './git.js';
 import { plain } from './text.js';
 
 const timeout = 5 * 60 * 1000;
@@ -11,8 +11,10 @@ const remembered = 100;
 // Files that choose what a build runs or installs. A teammate's changes to these need a person to look first, and
 // their dependencies would not match the ones installed here either way.
 const buildInputs =
-  /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|\.yarnrc\.yml|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.pnpmfile\.cjs|bun\.lockb?|\.npmrc|Cargo\.toml|Cargo\.lock|build\.rs|go\.mod|go\.sum|Makefile|pyproject\.toml|setup\.py|node_modules)$|(^|\/)(node_modules|\.cargo|\.yarn)\//;
-const secretName = /TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_KEY|^CLQN_/i;
+  /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|\.yarnrc\.yml|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.pnpmfile\.cjs|bun\.lockb?|\.npmrc|Cargo\.toml|Cargo\.lock|build\.rs|go\.mod|go\.sum|(GNU)?[Mm]akefile|pyproject\.toml|setup\.py|node_modules)$|(^|\/)(node_modules|\.cargo|\.yarn)\//;
+// Only what finding and running build tools takes. Anything else could hold a credential.
+const buildVariable =
+  /^(PATH|PATHEXT|HOME|USER|USERNAME|LOGNAME|SHELL|LANG|LC_\w+|TZ|TEMP|TMP|TMPDIR|OS|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|ALLUSERSPROFILE|PROGRAMFILES.*|COMMONPROGRAMFILES.*|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|NUMBER_OF_PROCESSORS|PROCESSOR_\w+|XDG_\w+_HOME|JAVA_HOME|ANDROID_HOME|GOPATH|GOROOT|CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN|PNPM_HOME|COREPACK_HOME|VOLTA_HOME|NVM_\w+|FNM_\w+)$/i;
 
 export interface BuildTarget {
   root: string;
@@ -66,7 +68,7 @@ export async function breaksTogether(
   const { mine, theirs, combined, theirFiles, theirName } = trees;
   if (combined === mine || combined === theirs) return undefined;
   if (theirFiles.some((file) => buildInputs.test(file)))
-    return { skipped: `${theirName} changed build settings or dependencies, so the combined build was not run` };
+    return { skipped: `${theirName} brings changed build settings or dependencies, so the combined build was not run` };
   const together = await buildTree(target, combined, signal);
   if (together.ok) return undefined;
   if (together.timedOut) return { skipped: 'The combined build took too long' };
@@ -108,6 +110,16 @@ async function installedRoot({ root, commonDir }: BuildTarget) {
   return own ? root : dirname(commonDir);
 }
 
+// Copies left behind when clqn was closed in the middle of a build.
+async function removeLeftovers(parent: string) {
+  for (const name of await readdir(parent).catch(() => [] as string[])) {
+    const path = join(parent, name);
+    const found = name.startsWith('build-') ? await lstat(path).catch(() => undefined) : undefined;
+    if (found && Date.now() - found.mtimeMs > 3 * timeout)
+      await rm(path, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 async function buildCopy(target: BuildTarget, tree: string, signal?: AbortSignal): Promise<BuildResult> {
   const { root, commonDir, command } = target;
   const installed = await realpath(await installedRoot(target));
@@ -115,17 +127,17 @@ async function buildCopy(target: BuildTarget, tree: string, signal?: AbortSignal
   const directory = join(commonDir, 'clqn', `build-${randomUUID().slice(0, 8)}`);
   const index = `${directory}.index`;
   const env = { GIT_INDEX_FILE: index, GIT_LFS_SKIP_SMUDGE: '1' };
+  await removeLeftovers(join(commonDir, 'clqn'));
   await mkdir(directory, { recursive: true });
   try {
     await git(root, ['read-tree', tree], signal, { env });
     await git(root, ['checkout-index', '--all', '--force', `--prefix=${directory.split(sep).join('/')}/`], signal, {
       env,
     });
-    const manifests = await git(root, ['ls-files', '-z', '--', 'package.json', '**/package.json'], signal, { env });
-    const packages = manifests
-      .split('\0')
-      .filter(Boolean)
-      .map((file) => dirname(file));
+    const manifests = await gitFields(root, ['ls-files', '-z', '--', 'package.json', '**/package.json'], signal, {
+      env,
+    });
+    const packages = manifests.map((file) => dirname(file));
     // Packages in this repository must resolve to the copy, not to the live checkout they are linked to.
     for (const path of new Set(['.', ...packages])) await linkModules(installed, directory, path);
     return await run(command, directory, installed, commonDir, signal);
@@ -169,9 +181,9 @@ function run(
   commonDir: string,
   signal?: AbortSignal,
 ): Promise<BuildResult> {
-  // The build runs teammates' code, so keep credentials out of its environment.
+  // The build runs teammates' code, so it gets no credentials from the environment.
   const env: NodeJS.ProcessEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([name]) => !secretName.test(name)),
+    Object.entries(process.env).filter(([name]) => buildVariable.test(name)),
   );
   const pathName = Object.keys(env).find((name) => name.toUpperCase() === 'PATH') ?? 'PATH';
   env[pathName] = [join(root, 'node_modules', '.bin'), env[pathName]].filter(Boolean).join(delimiter);

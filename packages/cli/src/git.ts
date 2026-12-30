@@ -57,11 +57,11 @@ async function execute(
     running.child.stdin?.end(options.input);
   }
   try {
-    return { stdout: (await running).stdout.trim(), code: 0 };
+    return { stdout: (await running).stdout, code: 0 };
   } catch (error) {
     const failure = error as Error & { code?: string | number; stdout?: string; stderr?: string };
     if (typeof failure.code === 'number' && options.allow?.includes(failure.code))
-      return { stdout: (failure.stdout ?? '').trim(), code: failure.code };
+      return { stdout: failure.stdout ?? '', code: failure.code };
     if (failure.code === 'ENOENT')
       throw new Error(`${file} is required for repository commands; install it and make it available on PATH`);
     // Never echo process arguments. Stderr is shown, redacted, only when verbose output is requested.
@@ -76,7 +76,7 @@ ${redactOutput(failure.stderr)}`
   }
 }
 export const command = async (file: 'git' | 'gh', args: string[], cwd?: string, signal?: AbortSignal) =>
-  (await execute(file, args, cwd, signal)).stdout;
+  (await execute(file, args, cwd, signal)).stdout.trim();
 export const gitResult = (cwd: string, args: string[], signal?: AbortSignal, options?: CommandOptions) =>
   execute(
     'git',
@@ -86,7 +86,10 @@ export const gitResult = (cwd: string, args: string[], signal?: AbortSignal, opt
     options,
   );
 export const git = async (cwd: string, args: string[], signal?: AbortSignal, options?: CommandOptions) =>
-  (await gitResult(cwd, args, signal, options)).stdout;
+  (await gitResult(cwd, args, signal, options)).stdout.trim();
+// For commands run with -z. Names keep their exact characters, including leading and trailing spaces.
+export const gitFields = async (cwd: string, args: string[], signal?: AbortSignal, options?: CommandOptions) =>
+  (await gitResult(cwd, args, signal, options)).stdout.split('\0').filter(Boolean);
 
 function slug(value: string): string {
   if (!slugPattern.test(value) || value.endsWith('.git') || value.includes('..') || value.endsWith('/.'))

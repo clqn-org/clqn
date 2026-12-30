@@ -98,12 +98,51 @@ test('Claude receives updates during its turn and processes a final update befor
   assert.deepEqual(await result, { ok: true, output: { tokens: 17, text: 'Updated final result' } });
 });
 
-test('a finished worker hears about a collision before closing, and updates are read once more', async () => {
+const finishTurn = (worker: Worker, ...uuids: unknown[]) =>
+  worker.event({
+    type: 'result',
+    result: 'Done',
+    user_message_uuids: uuids,
+    is_error: false,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+
+test('a finished worker is compared once more and hears about a collision before closing', async () => {
+  const worker = new Worker();
+  let found: string | undefined;
+  let reviews = 0;
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    updates: async (after) => ({ messages: [], next: after }),
+    collisions: {
+      async refresh() {
+        await setTimeout(20);
+        if (++reviews === 1) found = 'Collides with bob';
+      },
+      next: () => found,
+      sent: () => {
+        found = undefined;
+      },
+    },
+  });
+  finishTurn(worker, (await worker.received(0)).uuid);
+  const warned = await worker.received(1);
+  assert.match(JSON.stringify(warned.message), /Collides with bob/);
+  finishTurn(worker, warned.uuid);
+  assert.equal((await result).ok, true);
+  assert.equal(reviews, 2, 'every finished turn is compared once');
+  assert.equal(worker.input.length, 2);
+});
+
+test('a member’s update still reaches a worker while its finished work is being compared', async () => {
   const worker = new Worker();
   const update = { id: randomUUID(), sequence: 1, text: 'Also update the README' };
   let queued: (typeof update)[] = [];
-  let warnings = ['Collides with bob'];
-  const reviews: boolean[] = [];
+  let slow = true;
   const result = runWorkerSession({
     child: worker.child,
     runtime: 'claude',
@@ -115,36 +154,36 @@ test('a finished worker hears about a collision before closing, and updates are 
       return { messages, next: messages.at(-1)?.sequence ?? after };
     },
     collisions: {
-      async next(fresh) {
-        if (!fresh) return undefined;
-        reviews.push(fresh);
-        // An update that arrives during the last comparison must not be missed.
-        if (!warnings.length) queued = [update];
-        return warnings[0];
+      refresh() {
+        queued = [update];
+        return slow ? new Promise(() => undefined) : Promise.resolve();
       },
-      sent: () => {
-        warnings = [];
-      },
+      next: () => undefined,
+      sent: () => undefined,
     },
   });
-  const finish = (uuid: unknown) =>
-    worker.event({
-      type: 'result',
-      result: 'Done',
-      user_message_uuids: [uuid],
-      is_error: false,
-      usage: { input_tokens: 1, output_tokens: 1 },
-    });
-  finish((await worker.received(0)).uuid);
-  const warned = await worker.received(1);
-  assert.match(JSON.stringify(warned.message), /Collides with bob/);
-  finish(warned.uuid);
-  const followed = await worker.received(2);
+  finishTurn(worker, (await worker.received(0)).uuid);
+  const followed = await worker.received(1);
   assert.match(JSON.stringify(followed.message), /update the README/);
-  finish(followed.uuid);
+  slow = false;
+  finishTurn(worker, followed.uuid);
   assert.equal((await result).ok, true);
-  assert.deepEqual(reviews, [true, true, true], 'every finished turn is compared once');
-  assert.equal(worker.input.length, 3);
+});
+
+test('a comparison that never ends does not keep a finished worker open', async () => {
+  const worker = new Worker();
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    reviewLimit: 30,
+    updates: async (after) => ({ messages: [], next: after }),
+    collisions: { refresh: () => new Promise(() => undefined), next: () => undefined, sent: () => undefined },
+  });
+  finishTurn(worker, (await worker.received(0)).uuid);
+  assert.equal((await result).ok, true);
 });
 
 test('a collision found while a worker is busy reaches it mid-turn', async () => {
@@ -158,7 +197,8 @@ test('a collision found while a worker is busy reaches it mid-turn', async () =>
     pollInterval: 5,
     updates: async (after) => ({ messages: [], next: after }),
     collisions: {
-      next: async () => warning,
+      refresh: async () => undefined,
+      next: () => warning,
       sent: () => {
         warning = undefined;
       },
@@ -168,13 +208,7 @@ test('a collision found while a worker is busy reaches it mid-turn', async () =>
   warning = 'Collides with bob';
   const warned = await worker.received(1);
   assert.equal(warned.priority, 'next');
-  worker.event({
-    type: 'result',
-    result: 'Done',
-    user_message_uuids: [start.uuid, warned.uuid],
-    is_error: false,
-    usage: { input_tokens: 1, output_tokens: 1 },
-  });
+  finishTurn(worker, start.uuid, warned.uuid);
   assert.equal((await result).ok, true);
   assert.equal(worker.input.length, 2);
 });

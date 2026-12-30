@@ -30,10 +30,13 @@ interface WorkerSessionOptions {
   // Aborted when other usage puts the member over their token limit.
   limit?: AbortSignal | undefined;
   // Warns the worker when its unfinished work collides with someone else's.
-  collisions?: Pick<CollisionWatch, 'next' | 'sent'> | undefined;
+  collisions?: Pick<CollisionWatch, 'refresh' | 'next' | 'sent'> | undefined;
+  // The longest a finished worker waits for its last comparison.
+  reviewLimit?: number | undefined;
 }
 
 const pollInterval = 1000;
+const reviewLimit = 3 * 60 * 1000;
 const object = (value: unknown): Json =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : {};
 const str = (value: unknown) => (typeof value === 'string' ? value : undefined);
@@ -301,7 +304,9 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
   let polling = false;
   let after = 0;
   let idleRevision = 0;
-  let reviewedRevision = -1;
+  // The last finished turn whose work was compared with teammates', and the one being compared.
+  let reviewed = -1;
+  let reviewing = -1;
   let error: string | undefined;
   let ending = false;
   let finished = false;
@@ -322,12 +327,25 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
   };
   const session = runtime === 'claude' ? claudeSession(write, idle, fail) : codexSession(options, write, idle, fail);
 
+  async function review(collisions: Pick<CollisionWatch, 'refresh'>, revision: number) {
+    reviewing = revision;
+    let deadline: NodeJS.Timeout | undefined;
+    await Promise.race([
+      collisions.refresh().catch(() => undefined),
+      new Promise((done) => {
+        deadline = setTimeout(done, options.reviewLimit ?? reviewLimit);
+      }),
+    ]);
+    clearTimeout(deadline);
+    reviewed = revision;
+    void check();
+  }
+
   async function check() {
     if (polling || ending || finished || error) return;
     clearTimeout(timer);
     polling = true;
     const revision = idleRevision;
-    let reviewed = false;
     try {
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]);
       const page = await updates(after, signal);
@@ -338,16 +356,14 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
         return;
       }
       if (options.collisions) {
-        // Before ending, compare the finished work once more. Updates are read again after that.
-        reviewed = revision === idleRevision && !session.busy() && reviewedRevision !== revision;
-        const warning = await options.collisions.next(reviewed);
-        if (finished || error) return;
+        const warning = options.collisions.next();
         if (warning) {
           if (await session.send(warning, randomUUID())) options.collisions.sent();
           return;
         }
-        if (reviewed) {
-          reviewedRevision = revision;
+        // Compare the finished work once more before ending. Updates still arrive meanwhile.
+        if (revision === idleRevision && !session.busy() && reviewed !== revision) {
+          if (reviewing !== revision) void review(options.collisions, revision);
           return;
         }
       }
@@ -364,10 +380,7 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
     } finally {
       polling = false;
       if (!ending && !finished && !error)
-        timer = setTimeout(
-          () => void check(),
-          revision === idleRevision && !reviewed ? (options.pollInterval ?? pollInterval) : 0,
-        );
+        timer = setTimeout(() => void check(), revision === idleRevision ? (options.pollInterval ?? pollInterval) : 0);
     }
   }
 

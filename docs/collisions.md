@@ -79,8 +79,9 @@ Snapshots untouched for three days are ignored. Yours is removed once the work r
 
 To see whether merged work still builds, clqn builds it in a temporary copy inside `.git`. That runs your build command on teammates' unfinished code, on your machine, without asking each time. Only share with people whose branches you would check out and build.
 
-- Credentials such as `GITHUB_TOKEN` and anything named like a key, secret, or password are removed from the build's environment. The build can still read files on your machine.
-- If a teammate changed `package.json`, a lockfile, or another file that decides what a build runs or installs, clqn does not build their work.
+- This is not a sandbox. The build runs with your permissions, so it can read and change files on your machine, including the dependencies installed in your clone.
+- The build gets only the environment variables needed to find and run tools. Tokens, database addresses, and other variables from your terminal are left out.
+- If merging a teammate's work would bring in a changed `package.json`, lockfile, `Makefile`, or similar file, clqn does not build it. This avoids surprises from new dependencies and scripts, but cannot recognize every file a build might run.
 - A failure is reported only when each side builds alone.
 - Results are remembered, builds run one at a time, and each stops after five minutes.
 
@@ -107,3 +108,4 @@ This stops sharing, removes your snapshots from `origin`, and removes the agent 
 - Work is compared at most a minute or so after it changes. Two people editing at the same moment both find out on their next check.
 - Build checks are only as good as the command. A type check finds a changed function signature, but not a change in behavior.
 - While a merge or rebase has conflicts, your work is not compared.
+- `origin` must push to the repository it fetches from. If you push to a fork, clqn does not share your work.
