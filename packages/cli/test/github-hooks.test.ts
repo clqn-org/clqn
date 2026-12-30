@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { fakeProgram } from '../../../scripts/test-node.js';
 import { configureGithubWebhook, removeGithubWebhook } from '../src/github-hooks.js';
 
 const repository = 'example/project';
@@ -22,10 +23,10 @@ async function fixture(t: TestContext, hooks: unknown[] = []) {
   const hooksPath = join(directory, 'hooks.json');
   const logPath = join(directory, 'requests.jsonl');
   await writeFile(hooksPath, JSON.stringify(hooks));
-  await writeFile(
-    join(bin, 'gh'),
-    `#!${process.execPath}
-const fs = require('node:fs');
+  await fakeProgram(
+    bin,
+    'gh',
+    `const fs = require('node:fs');
 const args = process.argv.slice(2);
 let raw = '';
 process.stdin.setEncoding('utf8');
@@ -43,7 +44,6 @@ process.stdin.on('end', () => {
  else process.stdout.write(JSON.stringify({id: method === 'PATCH' ? 42 : 91, config:{url:body.config.url,secret:body.config.secret}}));
 });
 `,
-    { mode: 0o755 },
   );
   Object.assign(process.env, {
     PATH: bin,
@@ -185,7 +185,7 @@ test('invalid repository, URL, and secret inputs are rejected before starting gh
 
 test('a missing GitHub CLI produces an actionable error without exposing setup values', async (t) => {
   const f = await fixture(t, [[]]);
-  await rm(join(f.bin, 'gh'));
+  await rm(f.bin, { recursive: true });
   await assert.rejects(configureGithubWebhook({ repository, url, secret }), (error) => {
     assert.ok(error instanceof Error);
     assert.match(error.message, /gh|GitHub CLI/i);

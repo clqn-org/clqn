@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ClqnClient, defaultChatSettings } from '@clqn/shared';
+import { fakeProgram, unixModes } from '../../../scripts/test-node.js';
 import { readConfig, readServer, writeConfig } from '../src/config.js';
 import { chooseClan, GoBack, savedClan, setupChatRepository, signIn, signOut } from '../src/setup.js';
 
@@ -104,7 +105,7 @@ test('GitHub sign-in saves only the clqn token and the server, and retries a tem
   // A new sign-in keeps the selected clan.
   assert.deepEqual(await readConfig(f.url), { token, clanId });
   assert.equal(await readServer(), f.url);
-  assert.equal((await stat(f.directory)).mode & 0o777, 0o700);
+  if (unixModes) assert.equal((await stat(f.directory)).mode & 0o777, 0o700);
   const printed = (console.error as unknown as { mock: { calls: { arguments: unknown[] }[] } }).mock.calls
     .map((call) => call.arguments.join(' '))
     .join('\n');
@@ -222,16 +223,15 @@ test('chat setup links the verified origin only after the leader agrees', async 
   const bin = join(f.directory, 'bin');
   const installLog = join(f.directory, 'hook.json');
   await mkdir(bin);
-  await writeFile(
-    join(bin, 'gh'),
-    `#!${process.execPath}
-const fs = require('node:fs');
+  await fakeProgram(
+    bin,
+    'gh',
+    `const fs = require('node:fs');
 if (process.argv.includes('POST')) {
   fs.writeFileSync(${JSON.stringify(installLog)}, fs.readFileSync(0, 'utf8'));
   process.stdout.write('{"id":5}');
 } else process.stdout.write('[[]]');
 `,
-    { mode: 0o755 },
   );
   const previousPath = process.env.PATH;
   t.after(() => {

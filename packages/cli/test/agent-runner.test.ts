@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { devNull, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test, { type TestContext } from 'node:test';
@@ -19,6 +19,7 @@ import {
   type RepositoryReport,
   type TaskRepository,
 } from '@clqn/shared';
+import { fakeProgram, installedProgram, noGitConfig } from '../../../scripts/test-node.js';
 import { startAgentRunner } from '../src/agent-runner.js';
 import {
   agentCommand,
@@ -1354,12 +1355,12 @@ test('a finished provider worker reuses its PR after a failed report and a resta
   const origin = `https://github.com/${slug}.git`;
   const url = `https://github.com/${slug}/pull/7`;
   const execute = promisify(execFile);
-  const actualGit = (await execute('which', ['git'])).stdout.trim();
+  const actualGit = await installedProgram('git');
   const git = async (cwd: string, ...args: string[]) =>
     (
       await execute(actualGit, args, {
         cwd,
-        env: { ...process.env, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' },
+        env: { ...process.env, GIT_CONFIG_GLOBAL: noGitConfig, GIT_CONFIG_NOSYSTEM: '1' },
       })
     ).stdout.trim();
   const remote = join(f.directory, 'remote.git');
@@ -1378,22 +1379,21 @@ test('a finished provider worker reuses its PR after a failed report and a resta
   const marker = join(f.directory, 'pr-created');
   await mkdir(bin);
   // Redirect only Git transport to a local bare origin. Repository identity still uses the GitHub URL.
-  await writeFile(
-    join(bin, 'git'),
-    `#!${process.execPath}
-const { spawnSync } = require('node:child_process');
+  await fakeProgram(
+    bin,
+    'git',
+    `const { spawnSync } = require('node:child_process');
 const args = process.argv.slice(2);
 const transport = args.some(arg => ['ls-remote', 'fetch', 'push'].includes(arg));
 const config = transport ? ${JSON.stringify(['-c', `url.${remote}.insteadOf=${origin}`, '-c', 'protocol.file.allow=always'])} : [];
-const result = spawnSync(${JSON.stringify(actualGit)}, [...config, ...args], { stdio: 'inherit', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: ${JSON.stringify(devNull)} } });
+const result = spawnSync(${JSON.stringify(actualGit)}, [...config, ...args], { stdio: 'inherit', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: ${JSON.stringify(noGitConfig)} } });
 process.exit(result.status ?? 1);
 `,
-    { mode: 0o700 },
   );
-  await writeFile(
-    join(bin, 'gh'),
-    String.raw`#!${process.execPath}
-const { execFileSync } = require('node:child_process');
+  await fakeProgram(
+    bin,
+    'gh',
+    String.raw`const { execFileSync } = require('node:child_process');
 const { appendFileSync, existsSync } = require('node:fs');
 const marker = ${JSON.stringify(marker)};
 const pr = ${JSON.stringify({ number: 7, url, state: 'OPEN', headRefName: branch, headRepository: { nameWithOwner: slug }, baseRefName: 'main', isCrossRepository: false, mergeCommit: null, statusCheckRollup: [] })};
@@ -1406,7 +1406,6 @@ switch (process.argv[3]) {
   default: process.exit(1);
 }
 `,
-    { mode: 0o700 },
   );
   const previousPath = process.env.PATH;
   process.env.PATH = `${bin}${delimiter}${previousPath}`;
