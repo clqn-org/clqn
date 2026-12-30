@@ -58,7 +58,7 @@ Add `--json` for scripts. You rarely need this command, because the same informa
 
 An agent hears about each collision once, and again only if it goes away and comes back. Agents are told to adjust their own side if it fits the task, and otherwise to say so. They are never told to edit a teammate's work.
 
-The pull request screen compares pull requests as text even when sharing is off, because they are already on GitHub. It builds them together only when sharing is on.
+The pull request screen compares pull requests as text even when sharing is off, because they are already on GitHub. It builds them together, and compares them with unfinished work, only when sharing is on. It says so when something could not be compared.
 
 ## Pick up a teammate's work
 
@@ -78,7 +78,7 @@ clqn never commits, stashes, or changes files in your checkout. It writes a snap
 
 **Anyone who can read the repository can read the snapshots. In a public repository, that is everyone.** If you paste a secret into a tracked file, treat it as leaked, as you would after a push. Snapshots may stay in the host's storage after the ref is removed.
 
-In chat, the names, branch or task titles, and file names of unfinished work are also given to the orchestrator and to workers, so they reach those agents' model providers. File contents are not.
+In chat, the names, branch or task titles, and file names of shared unfinished work are also given to the orchestrator and to workers, so they reach those agents' model providers. File contents are not, and neither are the names of files you have not added yet.
 
 Names are not verified. Anyone who can push to the repository can share work under any name.
 
@@ -90,7 +90,7 @@ To see whether merged work still builds, clqn builds it in a temporary copy insi
 
 - This is not a sandbox. The build runs with your permissions, so it can read and change files on your machine, including the dependencies installed in your clone.
 - The build gets only the environment variables needed to find and run tools. Tokens, database addresses, and other variables from your terminal are left out.
-- If merging a teammate's work would bring in a changed `package.json`, lockfile, `Makefile`, or similar file, clqn does not build it. This avoids surprises from new dependencies and scripts, but cannot recognize every file a build might run.
+- A build runs only with a `package.json`, lockfile, `Makefile`, and similar files that match your own or the current default branch. If a teammate's work brings different ones, clqn does not build it. This avoids surprises from new dependencies and scripts, but cannot recognize every file a build might run.
 - A failure is reported only when each side builds alone.
 - Results are remembered, builds run one at a time, and each stops after five minutes.
 

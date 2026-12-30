@@ -66,11 +66,11 @@ test('any member can find the PR and only the leader sees approval for the displ
   }
 });
 
-test('collisions stay visible next to the approval, even in the smallest terminal', () => {
+test('collisions and gaps stay visible next to the approval, even in the smallest terminal', () => {
   const requests = chatPullRequests(chat(repository, true));
   const selected = pullRequestKey(requests[0]!);
-  const lines = (rows: number, collisions: string[] | undefined, comparing = false) =>
-    pullRequestsFrame({
+  const show = (rows: number, collisions?: string[], unchecked: string[] = [], comparing = false) => {
+    const { lines } = pullRequestsFrame({
       columns: 72,
       rows,
       color: false,
@@ -78,23 +78,28 @@ test('collisions stay visible next to the approval, even in the smallest termina
       clan: 'Docs',
       requests,
       selected,
-      collisions,
+      collisions: collisions && { collisions, unchecked },
       comparing,
-    }).lines;
+    });
+    assert.ok(lines.length <= rows, `${lines.length} lines fit in ${rows}`);
+    assert.match(lines.join('\n'), /Y Approve merge/);
+    return lines.join('\n');
+  };
   const three = ['Conflicts with #8 in a.ts', 'Conflicts with #9 in b.ts', 'Breaks the build with ben'];
   for (const rows of [12, 13, 24])
-    for (const collisions of [undefined, [], three.slice(0, 1), three]) {
-      const frame = lines(rows, collisions);
-      assert.ok(frame.length <= rows, `${frame.length} lines fit in ${rows}`);
-      assert.match(frame.join('\n'), /Y Approve merge/);
-      if (collisions?.length) assert.match(frame.join('\n'), /! /);
-    }
-  assert.match(lines(12, three).join('\n'), /! 3 collisions with other open work/);
-  assert.match(lines(13, three).join('\n'), /! Conflicts with #8 in a\.ts\n! and 2 more/);
-  assert.match(lines(24, three).join('\n'), /! Breaks the build with ben/);
-  assert.match(lines(24, []).join('\n'), /Fits with all other open work/);
-  assert.match(lines(24, undefined, true).join('\n'), /Comparing with other open work/);
-  assert.doesNotMatch(lines(24, undefined).join('\n'), /Comparing|Fits/);
+    for (const collisions of [three.slice(0, 1), three]) assert.match(show(rows, collisions, ['builds']), /! /);
+  assert.match(show(12, three), /! 3 collisions with other open work/);
+  assert.match(show(13, three), /! Conflicts with #8 in a\.ts\n! and 2 more/);
+  assert.match(show(24, three, ['builds']), /! Breaks the build with ben\nNot compared: builds/);
+  assert.match(show(24, []), /Fits with all other open work/);
+  for (const rows of [12, 24]) {
+    const partial = show(rows, [], ['#9 is not on origin yet']);
+    assert.match(partial, /No collisions found, but not everything was compared/);
+    assert.doesNotMatch(partial, /Fits/);
+  }
+  assert.match(show(24, [], ['#9 is not on origin yet']), /Not compared: #9 is not on origin yet/);
+  assert.match(show(24, undefined, [], true), /Comparing with other open work/);
+  assert.doesNotMatch(show(24), /Comparing|Fits/);
 });
 
 test('the chat merger processes approved heads for the active leader and reports only GitHub-confirmed merges', async () => {

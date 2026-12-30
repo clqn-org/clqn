@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { devNull } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { breaksTogether } from './collision-build.js';
+import { breaksTogether, isBuildInput } from './collision-build.js';
 import { defaultBranch, git, gitFields, gitResult } from './git.js';
 import { clip, plain } from './text.js';
 
@@ -29,6 +30,10 @@ export interface Workspace {
   clone?: string | undefined;
   // The command that shows whether a merged tree still builds.
   build?: string | undefined;
+  // This member chose to compare text only, so no command is detected for them.
+  textOnly?: boolean | undefined;
+  // Merge programs from this machine's Git configuration, which a comparison must not start.
+  mergeDrivers?: boolean | undefined;
   // Set once this member has said no, so the chat does not ask again.
   asked?: boolean | undefined;
 }
@@ -39,6 +44,7 @@ export interface Mate {
   name: string;
   // Their branch or task title.
   label: string;
+  branch: string;
   updatedAt: number;
   files: string[];
 }
@@ -88,12 +94,19 @@ export async function workspace(cwd: string, signal?: AbortSignal): Promise<Work
     name: config.get('clqn.name'),
     clone: config.get('clqn.clone'),
     build: config.get('clqn.build') || undefined,
+    textOnly: config.get('clqn.build') === '',
+    mergeDrivers: [...config.keys()].some((key) => key.startsWith('merge.')),
     asked: config.has('clqn.asked'),
   };
 }
 
 async function settings(root: string, signal?: AbortSignal) {
-  const { stdout } = await gitResult(root, ['config', '--null', '--get-regexp', '^clqn\\.'], signal, { allow: [1] });
+  const { stdout } = await gitResult(
+    root,
+    ['config', '--null', '--get-regexp', '^(clqn\\.|merge\\..*\\.driver$)'],
+    signal,
+    { allow: [1] },
+  );
   return new Map(
     stdout
       .split('\0')
@@ -189,20 +202,34 @@ const commitTree = (
   work: Workspace,
   tree: string,
   parents: string[],
-  subject: string,
+  message: string[],
   date?: string,
   signal?: AbortSignal,
 ) =>
-  git(work.root, ['commit-tree', tree, ...parents.flatMap((parent) => ['-p', parent]), '-m', subject], signal, {
-    env: identity(work.name!, date),
-  });
+  git(
+    work.root,
+    [
+      'commit-tree',
+      tree,
+      ...parents.flatMap((parent) => ['-p', parent]),
+      ...message.flatMap((paragraph) => ['-m', paragraph]),
+    ],
+    signal,
+    { env: identity(work.name!, date) },
+  );
+
+const emptyTree = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 async function merge(work: Workspace, ours: string, theirs: string, signal?: AbortSignal) {
   const { stdout, code } = await gitResult(
     work.root,
-    ['merge-tree', '--write-tree', '--no-messages', '--name-only', '-z', ours, theirs],
+    [
+      ...(work.mergeDrivers ? ['-c', `core.attributesFile=${devNull}`] : []),
+      ...['merge-tree', '--write-tree', '--no-messages', '--name-only', '-z', ours, theirs],
+    ],
     signal,
-    { allow: [1] },
+    // Merge programs run only for paths that attributes assign to them, so ignore the attributes in that case.
+    { allow: [1], ...(work.mergeDrivers ? { env: { GIT_ATTR_SOURCE: emptyTree } } : {}) },
   );
   const [tree, ...files] = stdout.split('\0').filter(Boolean);
   if (!tree || !shaPattern.test(tree)) throw new Error('Git could not test the merge');
@@ -237,27 +264,40 @@ export async function compareWork(
   const merged = await merge(work, mine.commit, other.commit, signal);
   if (merged.conflict) return { kind: 'conflict', files: merged.files };
   if (!work.build) return undefined;
-  const base = `refs/remotes/origin/${work.base}`;
-  // Everything the merge would bring into a build here, plus what the other side changed when built alone.
-  const [theirs, introduced, changed] = await Promise.all([
-    treeOf(work, other.commit, signal),
-    gitFields(work.root, ['diff', '--name-only', '--no-renames', '-z', mine.tree, merged.tree], signal),
-    changedFiles(work, base, other.commit, signal),
-  ]);
-  const settings = mine.name ? await changedFiles(work, base, mine.commit, signal) : [];
+  const theirs = await treeOf(work, other.commit, signal);
+  if (merged.tree === mine.tree || merged.tree === theirs) return undefined;
+  const own = mine.name ? undefined : mine.tree;
+  // This side first, so a merged tree that carries its settings is not blamed on the other one.
+  for (const [name, tree] of [
+    ...(mine.name ? [[mine.name, mine.tree] as const] : []),
+    [other.name, theirs],
+    [other.name, merged.tree],
+  ] as const)
+    if (await foreignBuildInputs(work, tree, own, signal))
+      return { kind: 'skipped', reason: `${name} brings changed build settings or dependencies, so it was not built` };
+  // Sharing may have been turned off, here or in another terminal, since this comparison started.
+  if ((await settings(work.root, signal)).get('clqn.name') !== work.name)
+    return { kind: 'skipped', reason: 'Sharing was turned off' };
   const broken = await breaksTogether(
     { root: work.root, commonDir: work.commonDir, command: work.build },
-    {
-      mine: mine.tree,
-      theirs,
-      combined: merged.tree,
-      theirFiles: [...introduced, ...changed, ...settings],
-      theirName: other.name,
-    },
+    { mine: mine.tree, theirs, combined: merged.tree, myName: mine.name, theirName: other.name },
     signal,
   );
   if (broken?.output !== undefined) return { kind: 'build', output: broken.output };
   return broken?.skipped ? { kind: 'skipped', reason: broken.skipped } : undefined;
+}
+
+// A build here may only run or install what is already on the base branch or what this member wrote. Comparing whole
+// trees also covers settings that reached a pull request through an old version of the base branch.
+async function foreignBuildInputs(work: Workspace, tree: string, own: string | undefined, signal?: AbortSignal) {
+  const differs = async (from: string) =>
+    (await gitFields(work.root, ['diff', '--name-only', '--no-renames', '-z', `${from}^{tree}`, tree], signal)).filter(
+      isBuildInput,
+    );
+  const changed = await differs(`refs/remotes/origin/${work.base}`);
+  if (!changed.length || !own) return changed.length > 0;
+  const fromOwn = new Set(await differs(own));
+  return changed.some((file) => fromOwn.has(file));
 }
 
 interface Entry {
@@ -265,6 +305,7 @@ interface Entry {
   commit: string;
   updatedAt: number;
   label: string;
+  branch: string;
 }
 
 async function entries(work: Workspace, signal?: AbortSignal): Promise<Entry[]> {
@@ -273,20 +314,38 @@ async function entries(work: Workspace, signal?: AbortSignal): Promise<Entry[]> 
     [
       'for-each-ref',
       '--sort=-committerdate',
-      '--format=%(refname)%00%(objectname)%00%(committerdate:unix)%00%(contents:subject)',
+      '--format=%(refname)%00%(objectname)%00%(committerdate:unix)%00%(contents:subject)%00%(contents:body)',
       namespace,
     ],
     signal,
   );
   return lines(listed).flatMap((line) => {
-    const [ref = '', commit = '', seconds, subject = ''] = line.split('\0');
+    // Only the first line of a body is read. Further lines do not look like a ref, so they are dropped below.
+    const [ref = '', commit = '', seconds, subject = '', branch = ''] = line.split('\0');
     // Names and labels come from whoever pushed the ref, so accept only the expected shape.
     if (!materef.test(ref) || !shaPattern.test(commit)) return [];
-    return [{ ref, commit, updatedAt: Number(seconds) * 1000, label: clip(plain(subject), 80) }];
+    return [
+      {
+        ref,
+        commit,
+        updatedAt: Number(seconds) * 1000,
+        label: clip(plain(subject), 80),
+        branch: plain(branch).trim().slice(0, 200),
+      },
+    ];
   });
 }
 
 const fetchMarker = (work: Workspace) => join(work.commonDir, 'clqn', 'fetched');
+
+const fetchOptions = [
+  ...['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '--quiet', '--prune', '--no-tags'],
+  ...['--no-recurse-submodules', '--no-write-fetch-head', 'origin'],
+];
+
+// Reads the base branch and published branches, and nobody's unfinished work.
+export const fetchBase = (work: Workspace, branches: string[], signal?: AbortSignal) =>
+  git(work.root, [...fetchOptions, `+refs/heads/${work.base}:refs/remotes/origin/${work.base}`, ...branches], signal);
 
 // Reads everyone's snapshots and the base branch. Several watchers in one clone share a recent fetch.
 export async function fetchMates(work: Workspace, maxAge = 0, signal?: AbortSignal): Promise<void> {
@@ -295,18 +354,7 @@ export async function fetchMates(work: Workspace, maxAge = 0, signal?: AbortSign
   if (last && Date.now() - last.mtimeMs < maxAge) return;
   await git(
     work.root,
-    [
-      ...['-c', 'gc.auto=0', '-c', 'maintenance.auto=false'],
-      'fetch',
-      '--quiet',
-      '--prune',
-      '--no-tags',
-      '--no-recurse-submodules',
-      '--no-write-fetch-head',
-      'origin',
-      `+${namespace}*:${namespace}*`,
-      `+refs/heads/${work.base}:refs/remotes/origin/${work.base}`,
-    ],
+    [...fetchOptions, `+${namespace}*:${namespace}*`, `+refs/heads/${work.base}:refs/remotes/origin/${work.base}`],
     signal,
   );
   await mkdir(join(work.commonDir, 'clqn'), { recursive: true });
@@ -372,7 +420,7 @@ export async function checkCollisions(work: Workspace, options: CheckOptions = {
   else {
     const parents = await publishedParents(work, signal);
     // A fixed date keeps repeated checks of the same files from piling up new objects.
-    const commit = await commitTree(work, files.local, parents, 'local', '@0 +0000', signal);
+    const commit = await commitTree(work, files.local, parents, ['local'], '@0 +0000', signal);
     result.files = await changedFiles(work, base, commit, signal);
     const shared = options.includeNew ? files.local : files.shared;
     if (!options.includeNew) result.unshared = files.unshared;
@@ -477,7 +525,7 @@ async function share(work: Workspace, tree: string, parents: string[], label?: s
   const ref = ownRef(work);
   const known = await entries(work, signal);
   const current = known.find((entry) => entry.ref === ref);
-  const probe = await commitTree(work, tree, parents, 'local', '@0 +0000', signal);
+  const probe = await commitTree(work, tree, parents, ['local'], '@0 +0000', signal);
   const base = `refs/remotes/origin/${work.base}`;
   const baseTree = await treeOf(work, base, signal);
   // Finished workers and removed worktrees never check again, so the rest of this clone withdraws their snapshots.
@@ -502,9 +550,11 @@ async function share(work: Workspace, tree: string, parents: string[], label?: s
     if (sameTree === tree && sameParents === parents.join(' ')) return;
   }
   const branch =
-    label ??
-    (await gitResult(work.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], signal, { allow: [1] })).stdout.trim();
-  const commit = await commitTree(work, tree, parents, clip(plain(branch || 'detached'), 80), undefined, signal);
+    (
+      await gitResult(work.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], signal, { allow: [1] })
+    ).stdout.trim() || 'detached';
+  const message = [clip(plain(label ?? branch), 80), plain(branch).slice(0, 200)];
+  const commit = await commitTree(work, tree, parents, message, undefined, signal);
   await push(work, [`+${commit}:${ref}`], signal);
   // Other worktrees of this clone see it without waiting for a fetch.
   await git(work.root, ['update-ref', ref, commit], signal);
@@ -519,20 +569,27 @@ const supported = async (root: string) => {
 export const canShare = async (work: Workspace) => (await supported(work.root)) && (await oneDestination(work));
 export const sharingDeclined = (work: Workspace) => git(work.root, ['config', '--local', 'clqn.asked', 'true']);
 
-export async function turnSharingOn(work: Workspace, name: string, build: string | undefined): Promise<Workspace> {
+// A build of false records the choice to compare text only.
+export async function turnSharingOn(
+  work: Workspace,
+  name: string,
+  build: string | false | undefined,
+): Promise<Workspace> {
   if (!(await supported(work.root))) throw new Error('Update Git to 2.38 or newer to check for collisions');
   if (!(await oneDestination(work))) throw new Error(`Cannot share: ${elsewhere}`);
   const clone = work.clone ?? randomBytes(4).toString('hex');
   await exclusively(work, async () => {
     // Withdraw snapshots shared under an earlier name, so teammates do not see this work twice.
     if (work.name && work.name !== name) await withdraw(work);
-    const values = { base: work.base, clone, build: build ?? '', name };
+    const values = { base: work.base, clone, ...(build === undefined ? {} : { build: build || '' }), name };
+    if (build === undefined)
+      await gitResult(work.root, ['config', '--local', '--unset-all', 'clqn.build'], undefined, { allow: [5] });
     // Builds that failed under an earlier setup get another try.
     await rm(join(work.commonDir, 'clqn', 'builds.json'), { force: true });
     for (const [key, value] of Object.entries(values))
       await git(work.root, ['config', '--local', `clqn.${key}`, value]);
   });
-  return { ...work, name, clone, build };
+  return { ...work, name, clone, build: build || undefined, textOnly: build === false };
 }
 
 async function withdraw(work: Workspace) {
@@ -580,6 +637,7 @@ export const mateLabel = ({ name, label }: Pick<Mate, 'name' | 'label'>) => plai
 export interface Unfinished {
   name: string;
   label: string;
+  branch: string;
   files: string[];
   // Whether it collides with this checkout.
   collides: boolean;
@@ -589,17 +647,29 @@ export interface Unfinished {
 export function unfinishedWork(check: Check | undefined): Unfinished[] {
   if (!check) return [];
   const colliding = new Set(check.collisions.map((collision) => collision.with.ref));
+  // New files that were not added yet stay private, and so do their names.
+  const files = check.files.filter((file) => !check.unshared.includes(file));
   return [
-    ...(check.files.length
-      ? [{ name: check.name, label: 'this checkout', files: check.files, collides: colliding.size > 0 }]
+    ...(files.length
+      ? [{ name: check.name, label: 'this checkout', branch: '', files, collides: colliding.size > 0 }]
       : []),
-    ...check.mates.map(({ ref, name, label, files }) => ({ name, label, files, collides: colliding.has(ref) })),
+    ...check.mates.map(({ ref, name, label, branch, files }) => ({
+      name,
+      label,
+      branch,
+      files,
+      collides: colliding.has(ref),
+    })),
   ];
 }
 
-// The same for an agent about to start work. Leaves out the task's own earlier snapshot.
-export function unfinishedNote(unfinished: Unfinished[], title: string): string {
-  const others = unfinished.filter(({ label }) => label !== clip(plain(title), 80));
+// Leaves out a task's own earlier snapshot. The branch names the task, while a title could match someone else's work.
+export const otherWork = (unfinished: Unfinished[], taskId: string | null | undefined) =>
+  unfinished.filter(({ branch }) => !taskId || branch !== `clqn/task-${taskId}`);
+
+// The same for an agent about to start work.
+export function unfinishedNote(unfinished: Unfinished[], taskId: string): string {
+  const others = otherWork(unfinished, taskId);
   if (!others.length) return '';
   const lines = others.map((entry) => {
     const shown = entry.files.slice(0, 15);

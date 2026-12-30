@@ -1,6 +1,7 @@
 import type { ChatMergeRequest, ChatState, ClqnClient, TaskRepository } from '@clqn/shared';
 import type { Frame } from './chat-view.js';
 import { mergePullRequest } from './git.js';
+import type { RequestResult } from './pull-request-collisions.js';
 import { clip, painter, plain, type Tone } from './text.js';
 
 interface PullRequest extends ChatMergeRequest {
@@ -49,7 +50,7 @@ export function pullRequestsFrame(view: {
   selected?: string | undefined;
   status?: string | undefined;
   // What the selected request cannot be merged with. Undefined while that is being worked out.
-  collisions?: string[] | undefined;
+  collisions?: RequestResult | undefined;
   comparing?: boolean | undefined;
   notice?: string | undefined;
 }): Frame {
@@ -91,12 +92,20 @@ export function pullRequestsFrame(view: {
 
 // Other open work this request collides with, in the rows left between its details and the keys.
 function collisionLines(
-  { collisions, comparing }: { collisions?: string[] | undefined; comparing?: boolean | undefined },
+  { collisions: result, comparing }: { collisions?: RequestResult | undefined; comparing?: boolean | undefined },
   room: number,
 ): [string, Tone][] {
   if (room < 1) return [];
-  if (!collisions) return comparing ? [['Comparing with other open work…', 'muted']] : [];
-  if (!collisions.length) return [['Fits with all other open work', 'muted']];
+  if (!result) return comparing ? [['Comparing with other open work…', 'muted']] : [];
+  const { collisions, unchecked } = result;
+  const gaps: [string, Tone][] = unchecked.length ? [[`Not compared: ${unchecked.join('; ')}`, 'muted']] : [];
+  if (!collisions.length)
+    return gaps.length
+      ? ([['No collisions found, but not everything was compared', 'muted'], ...gaps] as [string, Tone][]).slice(
+          0,
+          room,
+        )
+      : [['Fits with all other open work', 'muted']];
   // Approving stays possible in the smallest terminal, so say something there too.
   if (room === 1 && collisions.length > 1)
     return [[`! ${collisions.length} collisions with other open work`, 'warning']];
@@ -105,7 +114,8 @@ function collisionLines(
   return [
     ...shown.map((text): [string, Tone] => [`! ${text}`, 'warning']),
     ...(more ? [[`! and ${more} more`, 'warning'] as [string, Tone]] : []),
-  ];
+    ...gaps,
+  ].slice(0, room);
 }
 
 // The server retains approvals across sessions. GitHub operations use the current leader's own GitHub CLI login.

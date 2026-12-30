@@ -366,7 +366,7 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
           : settings.field === collisionsField
             ? settings.collisions
               ? 'Press Enter to stop sharing and remove your unfinished work from origin.'
-              : 'Press Enter to find conflicting work early. Uploads your unfinished changes to a hidden ref that everyone who can read this repository can read, and builds teammates’ unfinished code on this machine.'
+              : 'Press Enter to see what finding conflicting work early would share, before you decide.'
             : settings.field === plannerLimitField
               ? `Enter a maximum for the clan. Blank uses ${defaultPlannerLimit}, fewer on low memory.`
               : settings.field === hostAgentField
@@ -424,6 +424,25 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     ...(showHint ? hintLines : []),
     ...(notice ? [notice] : []),
   ];
+}
+
+// What turning on collision warnings means. A yes counts only while all of it is on screen.
+export function sharingFrame(view: { columns: number; rows: number; color: boolean; terms: string }) {
+  const { columns, rows } = view;
+  const paint = painter(view.color);
+  const lines = [
+    paint(clip('Turn on collision warnings?', columns), 'bold'),
+    '',
+    ...view.terms.split('\n').flatMap((paragraph) => [...wrap(paragraph, Math.max(1, columns)), '']),
+    paint('Y Turn on · N Back', 'warning'),
+  ];
+  const readable = columns >= 28 && lines.length <= rows;
+  return {
+    readable,
+    lines: readable
+      ? lines
+      : wrap('Enlarge the terminal to read what this shares. N goes back.', Math.max(1, columns)).slice(0, rows),
+  };
 }
 
 export function chatFrame(view: View): ChatFrame {

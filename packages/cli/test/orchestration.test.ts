@@ -188,13 +188,20 @@ test('planning offers the models supported by the worker and allowed by its owne
 });
 
 test('planning sees what other people are changing, but not the task’s own earlier work', async () => {
-  const mate = (label: string, files: string[]) => ({ name: 'ben', label, files, collides: false });
+  const taskId = randomUUID();
+  const mate = (label: string, files: string[]) => ({
+    name: 'ben',
+    label,
+    branch: label === 'own' ? `clqn/task-${taskId}` : label,
+    files,
+    collides: false,
+  });
   const prompts: Record<string, unknown>[] = [];
   for (const unfinished of [
     undefined,
-    [mate('Add limits', ['own.ts'])],
+    [mate('own', ['own.ts'])],
     [
-      mate('Add limits', ['own.ts']),
+      mate('own', ['own.ts']),
       mate(
         'login-fix',
         Array.from({ length: 30 }, (_, index) => `${index}.ts`),
@@ -217,7 +224,7 @@ test('planning sees what other people are changing, but not the task’s own ear
             next: message(workId, 'Add rate limits'),
             pickId: randomUUID(),
             messages: [],
-            workItem: { id: workId, title: 'Add limits', status: 'queued' },
+            workItem: { id: workId, taskId, title: 'Add limits', status: 'queued' },
           }),
           listAgents: async () => ({ agents: [] }),
           decideChat: async () => ({}),

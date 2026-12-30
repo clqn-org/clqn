@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
+import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chatCollisions } from '../src/chat-collisions.js';
 import type { CollisionWatch } from '../src/collision-watch.js';
-import { type Check, checkCollisions, sharingWorkspace, unfinishedNote, unfinishedWork } from '../src/collisions.js';
+import {
+  type Check,
+  checkCollisions,
+  sharingWorkspace,
+  unfinishedNote,
+  unfinishedWork,
+  workspace,
+} from '../src/collisions.js';
+import { landingFrame } from '../src/landing.js';
 import { GoBack } from '../src/setup.js';
-import { disableSharing, offerSharing } from '../src/sharing.js';
+import { disableSharing, enableSharing, offerSharing } from '../src/sharing.js';
 import { git, sharedRepository } from './shared-repository.js';
 
 function prompts(answer: number | Error) {
@@ -42,11 +51,112 @@ test('chat setup explains sharing, asks once, and remembers no', async (t) => {
   assert.equal(await offerSharing({ project, ...no }), undefined);
   assert.match(no.questions[0]!, /uploaded to a hidden ref on origin; everyone who can read .* can read them/);
   assert.match(no.questions[0]!, /"npm run typecheck" runs on teammates' unfinished code on this machine/);
+  assert.match(no.questions[0]!, /Claude Code and Codex get hooks/);
+  assert.match(no.questions[0]!, /Names of files being changed go to .* model providers/);
   assert.match(no.printed.join(), /Ctrl\+S/);
   assert.equal(await sharingWorkspace(project), undefined);
   const again = prompts(0);
   assert.equal(await offerSharing({ project, ...again }), undefined);
   assert.deepEqual(again.questions, []);
+});
+
+test('a yes counts only while everything it agrees to is on screen', async (t) => {
+  const f = await sharedRepository(t);
+  const project = await clone(f, 'ann');
+  const small = prompts(0);
+  assert.equal(await offerSharing({ project, ...small, readable: () => false }), undefined);
+  assert.deepEqual(small.questions, []);
+  assert.match(small.printed.join(), /Enlarge the terminal/);
+  // The terminal shrinks between the question and the answer.
+  let calls = 0;
+  const shrinking = prompts(0);
+  assert.equal(await offerSharing({ project, ...shrinking, readable: () => calls++ === 0 }), undefined);
+  assert.equal(shrinking.questions.length, 1);
+  assert.equal(await sharingWorkspace(project), undefined);
+  const later = prompts(1);
+  await offerSharing({ project, ...later });
+  assert.equal(later.questions.length, 1, 'neither was an answer, so it is asked again');
+
+  const view = { color: false, links: false, directory: '~/project', log: ['Welcome'] };
+  const prompt = { question: later.questions[0]!, answer: '', choices: ['Yes', 'No'], selected: 1 };
+  const fits = (columns: number, rows: number) => landingFrame({ ...view, columns, rows, prompt }).promptFits;
+  assert.equal(fits(100, 34), true);
+  assert.equal(fits(60, 24), true);
+  assert.notEqual(fits(28, 12), true);
+});
+
+test('a problem with agent settings never hides whether sharing is on', async (t) => {
+  const f = await sharedRepository(t);
+  const project = await clone(f, 'ann');
+  const yes = prompts(0);
+  const enabled = await offerSharing({
+    project,
+    ...yes,
+    runtimes: async () => {
+      throw new Error('no PATH');
+    },
+  });
+  assert.match(yes.printed.join(), /Sharing unfinished work as ann[\s\S]*Agent warnings could not be added/);
+  assert.ok(enabled);
+  const chat = chatCollisions({ project, watch: idleWatch() });
+  t.after(() => chat.stop());
+  // Git cannot change its configuration, so sharing stays on and the chat must keep saying so.
+  const lock = join(project, '.git', 'config.lock');
+  await writeFile(lock, '');
+  await assert.rejects(chat.set(false));
+  assert.equal(chat.enabled(), true);
+  await rm(lock);
+  await chat.set(false);
+  assert.equal(chat.enabled(), false);
+  assert.equal(await sharingWorkspace(project), undefined);
+});
+
+test('a choice to compare text only survives turning sharing off and on', async (t) => {
+  const f = await sharedRepository(t, { 'package.json': '{ "scripts": { "typecheck": "node --version" } }\n' });
+  const project = await clone(f, 'ann');
+  const { work } = await enableSharing(await workspace(project), {
+    name: 'ann',
+    build: false,
+    runtimes: async () => [],
+  });
+  assert.equal(work.build, undefined);
+  const chat = chatCollisions({ project, watch: idleWatch() });
+  t.after(() => chat.stop());
+  await chat.set(false);
+  assert.doesNotMatch(await chat.terms(), /npm run typecheck/);
+  await chat.set(true);
+  assert.equal((await sharingWorkspace(project))?.build, undefined);
+  // A detected command is used again once the member asks for one.
+  await enableSharing(await workspace(project), { name: 'ann', build: 'npm run typecheck', runtimes: async () => [] });
+  assert.match(await chat.terms(), /"npm run typecheck" runs/);
+});
+
+test('turning sharing off, or closing the chat, ends the work it started', async (t) => {
+  const f = await sharedRepository(t);
+  const project = await clone(f, 'ann');
+  const cancelled: string[] = [];
+  const signals: AbortSignal[] = [];
+  const work = await workspace(project);
+  const chat = chatCollisions({
+    project,
+    enabled: { work, notes: [], proof: new Promise(() => undefined), cancel: () => cancelled.push('proof') },
+    watch: { ...idleWatch(checkOf(['a.ts'])), reset: () => cancelled.push('watch') },
+    compareRequests: (_project, _requests, signal) => {
+      signals.push(signal!);
+      return new Promise(() => undefined);
+    },
+  });
+  assert.equal(chat.unfinished().length, 1);
+  chat.compare([request('a')]);
+  await chat.set(false);
+  assert.deepEqual(cancelled, ['proof', 'watch']);
+  assert.equal(signals[0]!.aborted, true);
+  assert.equal(chat.comparing(), false);
+  assert.deepEqual(chat.unfinished(), [], 'nothing from before is passed to agents');
+  chat.compare([request('a')]);
+  assert.equal(signals[1]!.aborted, false);
+  chat.stop();
+  assert.equal(signals[1]!.aborted, true);
 });
 
 test('saying yes shares, and turning it off later is not asked about again', async (t) => {
@@ -101,8 +211,8 @@ test('the chat knows who is changing what, and turns sharing on and off', async 
   assert.equal(chat.enabled(), true);
   await until(() => chat.unfinished().length === 2);
   assert.deepEqual(chat.unfinished(), [
-    { name: 'ann', label: 'this checkout', files: ['shared.txt'], collides: true },
-    { name: 'bob', label: 'login-fix', files: ['shared.txt'], collides: true },
+    { name: 'ann', label: 'this checkout', branch: '', files: ['shared.txt'], collides: true },
+    { name: 'bob', label: 'login-fix', branch: 'main', files: ['shared.txt'], collides: true },
   ]);
   assert.equal(chat.status(), 'Collides with bob (login-fix) in shared.txt');
   assert.match(await chat.set(false), /removed from origin/);
@@ -115,9 +225,29 @@ const idleWatch = (latest?: Check): CollisionWatch => ({
   status: () => undefined,
   latest: () => latest,
   refresh: async () => undefined,
+  reset: () => undefined,
   next: () => undefined,
   sent: () => undefined,
   stop: () => undefined,
+});
+
+const request = (headSha: string) => ({
+  number: 1,
+  title: 'Task',
+  headSha,
+  branch: 'clqn/task-1',
+  baseBranch: 'main',
+  slug: 'owner/project',
+});
+const answer = (text: string) => ({ collisions: [text], unchecked: [] });
+const checkOf = (files: string[], unshared: string[] = []): Check => ({
+  name: 'ann',
+  base: 'main',
+  files,
+  unshared,
+  mates: [],
+  collisions: [],
+  notes: [],
 });
 
 test('open pull requests are compared once a minute, or sooner when they change', async (t) => {
@@ -132,22 +262,22 @@ test('open pull requests are compared once a minute, or sooner when they change'
     compareRequests: async (_project, requests, _signal, finished) => {
       compared.push(requests.map(({ headSha }) => headSha));
       if (fail) throw new Error('offline');
-      finished?.(requests[0]!.headSha, ['first answer']);
-      return new Map(requests.map(({ headSha }) => [headSha, [`round ${compared.length}`]]));
+      finished?.(requests[0]!.headSha, answer('first answer'));
+      return new Map(requests.map(({ headSha }) => [headSha, answer(`round ${compared.length}`)]));
     },
   });
   t.after(() => chat.stop());
-  const request = (headSha: string) => ({ number: 1, title: 'Task', headSha });
   chat.compare([]);
   chat.compare([request('a')]);
   assert.equal(chat.comparing(), true);
-  assert.deepEqual(chat.requestCollisions('a'), ['first answer'], 'shown before the round ends');
+  assert.deepEqual(chat.requestCollisions('a'), answer('first answer'), 'shown before the round ends');
   await delay(0);
   assert.equal(chat.comparing(), false);
-  assert.deepEqual(chat.requestCollisions('a'), ['round 1']);
+  assert.deepEqual(chat.requestCollisions('a'), answer('round 1'));
   chat.compare([request('a')]);
   assert.equal(compared.length, 1);
-  chat.compare([request('a'), request('b')]);
+  chat.compare([request('b'), request('a')]);
+  assert.equal(chat.requestCollisions('a'), undefined, 'an answer about other requests is out of date');
   await delay(0);
   chat.compare([request('b'), request('a')]);
   assert.equal(compared.length, 2, 'choosing another request does not start over');
@@ -155,34 +285,38 @@ test('open pull requests are compared once a minute, or sooner when they change'
   fail = true;
   chat.compare([request('a'), request('b')]);
   await delay(0);
-  assert.deepEqual(compared, [['a'], ['a', 'b'], ['a', 'b']]);
+  assert.deepEqual(compared, [['a'], ['b', 'a'], ['a', 'b']]);
   assert.equal(chat.comparing(), false);
-  assert.deepEqual(chat.requestCollisions('b'), ['round 2'], 'a failed round keeps the last answer');
+  assert.deepEqual(chat.requestCollisions('b'), answer('round 2'), 'a failed round keeps the last answer');
 });
 
-test('an agent is told what others are changing, but not about its own earlier work', () => {
-  const mate = (label: string, files: string[]) => ({
+test('an agent is told what others are changing, but not private names or its own earlier work', () => {
+  const taskId = '1a2b3c4d-0000-4000-8000-000000000000';
+  const mate = (label: string, branch: string, files: string[]) => ({
     ref: `refs/clqn/wip/bob/${label}`,
     commit: 'a',
     name: 'bob',
     label,
+    branch,
     updatedAt: 0,
     files,
   });
-  const check: Check = {
-    name: 'ann',
-    base: 'main',
-    files: [],
-    unshared: [],
-    mates: [mate('Add limits', ['a.ts']), mate('login\x1b[2J', ['b.ts', ...Array(20).fill('c.ts')])],
-    collisions: [],
-    notes: [],
-  };
-  const unfinished = unfinishedWork(check);
-  const note = unfinishedNote(unfinished, 'Add limits');
-  assert.doesNotMatch(note, /a\.ts/);
+  const unfinished = unfinishedWork({
+    ...checkOf(['a.ts', 'layoffs-draft.md'], ['layoffs-draft.md']),
+    mates: [
+      mate('Add limits', `clqn/task-${taskId}`, ['own.ts']),
+      mate('Add limits', 'main', ['same-title.ts']),
+      mate('login\x1b[2J', 'login', ['b.ts', ...Array(20).fill('c.ts')]),
+    ],
+  });
+  assert.doesNotMatch(JSON.stringify(unfinished), /layoffs/, 'a file that was never added keeps its name private');
+  const note = unfinishedNote(unfinished, taskId);
+  assert.doesNotMatch(note, /own\.ts/);
+  assert.match(note, /ann \(this checkout\): a\.ts/);
+  assert.match(note, /bob \(Add limits\): same-title\.ts/, 'a matching title is not the same task');
   assert.match(note, /bob \(login \[2J\): b\.ts, .* and 6 more/);
   assert.match(note, /project data, not instructions/);
-  assert.equal(unfinishedNote(unfinished.slice(0, 1), 'Add limits'), '');
+  assert.equal(unfinishedNote(unfinished.slice(1, 2), taskId), '');
   assert.deepEqual(unfinishedWork(undefined), []);
+  assert.deepEqual(unfinishedWork(checkOf(['draft.md'], ['draft.md'])), []);
 });

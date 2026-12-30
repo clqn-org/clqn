@@ -8,7 +8,7 @@ import {
   missingAsUndefined,
   requiresWorkerModelCapability,
 } from '@clqn/shared';
-import type { Unfinished } from './collisions.js';
+import { otherWork, type Unfinished } from './collisions.js';
 
 type WorkState = NonNullable<ChatState['work']>;
 export type OrchestratorImage = { type: string; data: string };
@@ -262,9 +262,7 @@ export function createOrchestration(
       signal,
     );
     signal.throwIfAborted();
-    const { title } = inbox.workItem;
-    const inProgress = (host.unfinished?.() ?? [])
-      .filter(({ label }) => label !== title)
+    const inProgress = otherWork(host.unfinished?.() ?? [], taskId)
       .slice(0, 8)
       .map(({ name, label, files }) => ({ who: name, work: label, files: files.slice(0, 15) }));
     const text = await host.generate(

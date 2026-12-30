@@ -8,13 +8,15 @@ import { plain } from './text.js';
 const timeout = 5 * 60 * 1000;
 const outputLimit = 256 * 1024;
 const remembered = 100;
-// Files that choose what a build runs or installs. A teammate's changes to these need a person to look first, and
+// Files that choose what a build runs or installs. Someone else's changes to these need a person to look first, and
 // their dependencies would not match the ones installed here either way.
 const buildInputs =
   /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|\.yarnrc\.yml|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.pnpmfile\.cjs|bun\.lockb?|\.npmrc|Cargo\.toml|Cargo\.lock|build\.rs|go\.mod|go\.sum|(GNU)?[Mm]akefile|pyproject\.toml|setup\.py|node_modules)$|(^|\/)(node_modules|\.cargo|\.yarn)\//;
 // Only what finding and running build tools takes. Anything else could hold a credential.
 const buildVariable =
   /^(PATH|PATHEXT|HOME|USER|USERNAME|LOGNAME|SHELL|LANG|LC_\w+|TZ|TEMP|TMP|TMPDIR|OS|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|ALLUSERSPROFILE|PROGRAMFILES.*|COMMONPROGRAMFILES.*|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|NUMBER_OF_PROCESSORS|PROCESSOR_\w+|XDG_\w+_HOME|JAVA_HOME|ANDROID_HOME|GOPATH|GOROOT|CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN|PNPM_HOME|COREPACK_HOME|VOLTA_HOME|NVM_\w+|FNM_\w+)$/i;
+
+export const isBuildInput = (file: string) => buildInputs.test(file);
 
 export interface BuildTarget {
   root: string;
@@ -25,7 +27,8 @@ interface Trees {
   mine: string;
   theirs: string;
   combined: string;
-  theirFiles: string[];
+  // Set when neither side is this member's own work.
+  myName?: string | undefined;
   theirName: string;
 }
 export interface BuildResult {
@@ -65,15 +68,15 @@ export async function breaksTogether(
   trees: Trees,
   signal?: AbortSignal,
 ): Promise<{ output?: string; skipped?: string } | undefined> {
-  const { mine, theirs, combined, theirFiles, theirName } = trees;
+  const { mine, theirs, combined, myName, theirName } = trees;
   if (combined === mine || combined === theirs) return undefined;
-  if (theirFiles.some((file) => buildInputs.test(file)))
-    return { skipped: `${theirName} brings changed build settings or dependencies, so the combined build was not run` };
   const together = await buildTree(target, combined, signal);
   if (together.ok) return undefined;
   if (together.timedOut) return { skipped: 'The combined build took too long' };
   if (!(await buildTree(target, mine, signal)).ok)
-    return { skipped: 'Your work does not build on its own yet, so combined builds were not compared' };
+    return {
+      skipped: `${myName ? `${myName} does` : 'Your work does'} not build on its own yet, so combined builds were not compared`,
+    };
   if (!(await buildTree(target, theirs, signal)).ok)
     return { skipped: `${theirName}'s work does not build on its own yet` };
   return { output: together.output };

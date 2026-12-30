@@ -4,7 +4,6 @@ import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
 import { agentHook } from './agent-hooks.js';
 import { type Runtime, runtimes } from './agent-session.js';
-import { detectBuild } from './collision-build.js';
 import {
   type Check,
   checkCollisions,
@@ -16,7 +15,7 @@ import {
   workspace,
 } from './collisions.js';
 import { git, inside, unusedPath } from './git.js';
-import { defaultName, disableSharing, enableSharing, sharingTerms } from './sharing.js';
+import { chosenBuild, defaultName, disableSharing, enableSharing, sharingTerms } from './sharing.js';
 import { plain } from './text.js';
 
 type Output = (value: unknown, human: string) => void;
@@ -68,8 +67,7 @@ async function turnOn(
   const current = await workspace(options.path);
   const name = options.name === undefined ? await defaultName(current) : mateName(options.name);
   if (!name) throw new Error('Choose the name teammates will see: clqn share on --name <name>');
-  const build =
-    options.build === false ? undefined : (options.build ?? current.build ?? (await detectBuild(current.root)));
+  const build = options.build ?? (await chosenBuild(current));
   if (!options.yes) {
     if (!process.stdin.isTTY || !process.stdout.isTTY)
       throw new Error('Sharing uploads your unfinished changes to origin. Add --yes to confirm');
@@ -95,7 +93,7 @@ async function turnOn(
         : `Build check is not working: ${build} fails on a clean copy of ${work.base}. Set another with --build "<command>"\n${indent(built.output)}`,
     );
   output(
-    { sharing: true, name, build: build ?? null, notes, check },
+    { sharing: true, name, build: build || null, notes, check },
     `Sharing as ${name}. Turn it off with clqn share off.\n${notes.join('\n')}\n\n${describeCheck(check)}`,
   );
 }

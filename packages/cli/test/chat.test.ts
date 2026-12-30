@@ -77,11 +77,20 @@ async function openChat(t: TestContext, collisions: NonNullable<Options['collisi
   await shows(/Join session/);
   await press('\r');
   await shows(/Message Orchestrator/);
-  return { press, shows, screen: () => screen.join('\n') };
+  return {
+    press,
+    shows,
+    resize(columns: number, rows: number) {
+      Object.assign(stdout, { columns, rows });
+      screen = [];
+      stdout.emit('resize');
+    },
+  };
 }
 
 const collisions = (changes: Partial<NonNullable<Options['collisions']>> = {}) => ({
   enabled: () => true,
+  terms: async () => `Everything that is shared.\n${'A long term that wraps. '.repeat(20)}`,
   set: async () => '',
   status: () => undefined,
   unfinished: () => [],
@@ -97,8 +106,8 @@ test('the chat shows who is changing what and which work collides', async (t) =>
     collisions({
       status: () => 'Collides with ben (login-fix) in api.ts',
       unfinished: () => [
-        { name: 'ben', label: 'login-fix', files: ['api.ts', 'app.ts'], collides: true },
-        { name: 'cam', label: 'docs', files: ['a.md'], collides: false },
+        { name: 'ben', label: 'login-fix', branch: 'login-fix', files: ['api.ts', 'app.ts'], collides: true },
+        { name: 'cam', label: 'docs', branch: 'docs', files: ['a.md'], collides: false },
       ],
     }),
   );
@@ -108,7 +117,7 @@ test('the chat shows who is changing what and which work collides', async (t) =>
   await chat.shows(/Collides with ben \(login-fix\) in api\.ts/);
 });
 
-test('collisions are switched from settings, with what that means on screen first', async (t) => {
+test('collisions are turned on only after everything they share has been on screen', async (t) => {
   let on = false;
   const asked: boolean[] = [];
   const chat = await openChat(
@@ -127,9 +136,23 @@ test('collisions are switched from settings, with what that means on screen firs
   // The session action is selected first; the row above it is Collisions.
   await chat.press('\x1b[A');
   await chat.shows(/› Collisions\s+Off/);
-  await chat.shows(/Uploads your unfinished changes to a hidden ref/);
-  assert.deepEqual(asked, []);
   await chat.press('\r');
+  await chat.shows(/Turn on collision warnings\?[\s\S]*Everything that is shared\.[\s\S]*Y Turn on/);
+  await chat.press('\r');
+  await chat.press('n');
+  await chat.shows(/› Collisions\s+Off/);
+  assert.deepEqual(asked, [], 'Enter and N agree to nothing');
+  await chat.press('\r');
+  await chat.shows(/Y Turn on/);
+  chat.resize(28, 12);
+  await chat.press('\x1b[B');
+  await chat.shows(/Enlarge the terminal to\s+read what this shares/);
+  await chat.press('y');
+  assert.deepEqual(asked, [], 'a yes needs the terms on screen');
+  chat.resize(110, 30);
+  await chat.press('\x1b[B');
+  await chat.shows(/Y Turn on/);
+  await chat.press('y');
   await chat.shows(/› Collisions\s+On/);
   await chat.shows(/sharing as ann/);
   await chat.press('\r');
@@ -139,7 +162,7 @@ test('collisions are switched from settings, with what that means on screen firs
 
 test('the leader sees what a pull request collides with while deciding on it', async (t) => {
   const compared = new Set<number>();
-  let answer: string[] | undefined;
+  let answer: { collisions: string[]; unchecked: string[] } | undefined;
   const chat = await openChat(
     t,
     collisions({
@@ -155,11 +178,11 @@ test('the leader sees what a pull request collides with while deciding on it', a
   await chat.shows(/#12 · 1 of 1/);
   await chat.shows(/Comparing with other open work/);
   assert.ok(compared.has(12));
-  answer = ['Conflicts with #13 Split the routes in api.ts'];
+  answer = { collisions: ['Conflicts with #13 Split the routes in api.ts'], unchecked: [] };
   await chat.press('\x1b[A');
   await chat.shows(/! Conflicts with #13 Split the routes in api\.ts/);
   await chat.shows(/Y Approve merge/);
-  answer = [];
+  answer = { collisions: [], unchecked: [] };
   await chat.press('\x1b[A');
   await chat.shows(/Fits with all other open work/);
 });

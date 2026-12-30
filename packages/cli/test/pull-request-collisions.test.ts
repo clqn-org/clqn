@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkCollisions, turnSharingOff } from '../src/collisions.js';
+import { checkCollisions, sharingWorkspace, turnSharingOff } from '../src/collisions.js';
 import { comparePullRequests } from '../src/pull-request-collisions.js';
 import { exists, git, sharedRepository } from './shared-repository.js';
 
@@ -14,7 +14,14 @@ async function pullRequest(f: Repository, number: number, title: string, changes
   await git(f.seed, 'add', '.');
   await git(f.seed, 'commit', '-m', title);
   await git(f.seed, 'push', 'origin', `HEAD:refs/heads/clqn/task-${number}`);
-  return { number, title, headSha: await git(f.seed, 'rev-parse', 'HEAD') };
+  return {
+    number,
+    title,
+    headSha: await git(f.seed, 'rev-parse', 'HEAD'),
+    branch: `clqn/task-${number}`,
+    baseBranch: 'main',
+    slug: 'owner/project',
+  };
 }
 
 const project = {
@@ -40,41 +47,53 @@ test('pull requests that pass alone but break each other are found before either
     order.push(headSha),
   );
   assert.deepEqual(order, [...result.keys()], 'each is reported as soon as it is known');
-  assert.deepEqual(result.get(first.headSha), [
+  assert.deepEqual(result.get(first.headSha)?.collisions, [
     'Breaks the build with #2 Greet Bob: Error: Bob: greet changed',
     'Conflicts with #3 Shout in greet.mjs',
   ]);
-  assert.match(result.get(second.headSha)?.[0] ?? '', /^Breaks the build with #1 Pass greet an object/);
-  assert.deepEqual(result.get(fourth.headSha), []);
+  assert.match(result.get(second.headSha)?.collisions[0] ?? '', /^Breaks the build with #1 Pass greet an object/);
+  assert.deepEqual(result.get(fourth.headSha), { collisions: [], unchecked: [] });
   assert.equal(await git(leader.root, 'status', '--porcelain=v1'), '');
 });
 
-test('a pull request is compared with unfinished work, except the snapshot it was made from', async (t) => {
+test('a pull request is compared with unfinished work, except the branch it was made from', async (t) => {
   const f = await sharedRepository(t);
   const leader = await f.person('leader');
   const bob = await f.person('bob');
-  const change = { 'shared.txt': 'one\nTASK\nthree\n' };
-  const request = await pullRequest(f, 1, 'Reword the middle', change);
+  const request = await pullRequest(f, 1, 'Reword the middle', { 'shared.txt': 'one\nTASK\nthree\n' });
+  // The same title as the request, but somebody else's work.
   await f.write(bob.root, { 'shared.txt': 'one\nBOB\nthree\n' });
-  await checkCollisions(bob, { label: 'login-fix' });
+  await checkCollisions(bob, { label: 'Reword the middle' });
   // The worker's last snapshot, taken before a review changed its pull request.
-  await f.write(leader.root, { 'shared.txt': 'one\nEARLIER\nthree\n' });
-  await checkCollisions({ ...leader }, { label: 'Reword the middle' });
+  const task = join(f.root, 'task');
+  await git(leader.root, 'worktree', 'add', '-b', request.branch, task);
+  await f.write(task, { 'shared.txt': 'one\nEARLIER\nthree\n' });
+  await checkCollisions((await sharingWorkspace(task))!, { label: 'Another title' });
   const result = await comparePullRequests(leader.root, [request]);
-  assert.deepEqual(result.get(request.headSha), ['Conflicts with bob (login-fix), unfinished in shared.txt']);
+  assert.deepEqual(result.get(request.headSha)?.collisions, [
+    'Conflicts with bob (Reword the middle), unfinished in shared.txt',
+  ]);
 });
 
-test('without sharing, pull requests are compared as text and nothing is built', async (t) => {
-  const f = await sharedRepository(t, project);
+test('without sharing, only published text is compared: no builds, no unfinished work, no merge programs', async (t) => {
+  const f = await sharedRepository(t, { ...project, '.gitattributes': '*.mjs merge=custom\n' });
+  const bob = await f.person('bob');
+  await f.write(bob.root, { 'greet.mjs': 'export const greet = () => "bob";\n' });
+  await checkCollisions(bob);
   const leader = await f.person('leader', 'node check.mjs');
   await turnSharingOff(leader);
+  const marker = join(f.root, 'driver-ran');
+  await git(leader.root, 'config', 'merge.custom.driver', `touch "${marker.replaceAll('\\', '/')}"`);
   const first = await pullRequest(f, 1, 'Pass greet an object', signature);
   const second = await pullRequest(f, 2, 'Greet Bob', caller);
   const third = await pullRequest(f, 3, 'Shout', { 'greet.mjs': 'export const greet = (name) => "HELLO " + name;\n' });
   const result = await comparePullRequests(leader.root, [first, second, third]);
-  assert.deepEqual(result.get(first.headSha), ['Conflicts with #3 Shout in greet.mjs']);
-  assert.deepEqual(result.get(second.headSha), []);
+  const unchecked = ['builds, while collisions are off'];
+  assert.deepEqual(result.get(first.headSha), { collisions: ['Conflicts with #3 Shout in greet.mjs'], unchecked });
+  assert.deepEqual(result.get(second.headSha), { collisions: [], unchecked });
   assert.equal(await exists(join(leader.commonDir, 'clqn', 'builds.json')), false);
+  assert.equal(await git(leader.root, 'for-each-ref', 'refs/clqn'), '', 'nobody’s unfinished work is fetched');
+  assert.equal(await exists(marker), false);
 });
 
 test('a pull request that changes build settings is never built, whichever one is selected', async (t) => {
@@ -83,6 +102,42 @@ test('a pull request that changes build settings is never built, whichever one i
   const first = await pullRequest(f, 1, 'Pass greet an object', { ...signature, 'package.json': '{}\n' });
   const second = await pullRequest(f, 2, 'Greet Bob', caller);
   const result = await comparePullRequests(leader.root, [first, second]);
-  assert.deepEqual([...result.values()], [[], []]);
+  for (const { collisions, unchecked } of result.values()) {
+    assert.deepEqual(collisions, []);
+    assert.match(unchecked.join(), /#1 brings changed build settings/);
+  }
   assert.equal(await exists(join(leader.commonDir, 'clqn', 'builds.json')), false);
+});
+
+test('build settings that main has since reverted are not run from older pull requests', async (t) => {
+  const f = await sharedRepository(t, { ...project, 'package.json': '{ "private": true }\n' });
+  const leader = await f.person('leader', 'node check.mjs');
+  const main = async (text: string) => {
+    await git(f.seed, 'switch', '--quiet', '--detach', 'origin/main');
+    await f.write(f.seed, { 'package.json': text });
+    await git(f.seed, 'commit', '-am', 'change build settings');
+    await git(f.seed, 'push', 'origin', 'HEAD:main');
+  };
+  await main('{ "scripts": { "check": "node reverted.mjs" } }\n');
+  const first = await pullRequest(f, 1, 'Pass greet an object', signature);
+  const second = await pullRequest(f, 2, 'Greet Bob', caller);
+  await main('{ "private": true }\n');
+  const result = await comparePullRequests(leader.root, [first, second]);
+  assert.match(result.get(first.headSha)?.unchecked.join() ?? '', /brings changed build settings/);
+  assert.equal(await exists(join(leader.commonDir, 'clqn', 'builds.json')), false);
+});
+
+test('gaps in a comparison are reported, not passed off as a clean result', async (t) => {
+  const f = await sharedRepository(t);
+  const leader = await f.person('leader');
+  const first = await pullRequest(f, 1, 'One', { 'one.txt': '1\n' });
+  const missing = { ...first, number: 2, headSha: 'd'.repeat(40), branch: 'clqn/task-2' };
+  const release = { ...first, number: 3, headSha: 'e'.repeat(40), baseBranch: 'release' };
+  const result = await comparePullRequests(leader.root, [first, missing, release]);
+  assert.deepEqual(result.get(first.headSha), {
+    collisions: [],
+    unchecked: ['#2 is not on origin yet', 'builds, without a build command'],
+  });
+  assert.deepEqual(result.get(missing.headSha)?.unchecked, ['its latest commit is not on origin yet']);
+  assert.deepEqual(result.get(release.headSha)?.unchecked, ['this request targets release']);
 });

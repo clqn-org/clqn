@@ -890,7 +890,7 @@ process.exit(spawnSync(${JSON.stringify(actualGit)}, [...config, ...args], { std
     spawn: f.spawn,
     runtimes: async () => ['claude'],
     agentClient: () => workerApi,
-    unfinished: () => [{ name: 'cam', label: 'docs', files: ['README.md'], collides: false }],
+    unfinished: () => [{ name: 'cam', label: 'docs', branch: 'docs', files: ['README.md'], collides: false }],
   });
   t.after(() => runner.stop());
   runner.update(

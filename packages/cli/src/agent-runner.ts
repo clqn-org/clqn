@@ -419,7 +419,7 @@ async function readPublication(taskId: string): Promise<PendingPublication | und
 }
 
 function workerPrompt(run: ChatRun, description: string, files: string[] = [], unfinished: Unfinished[] = []) {
-  const others = unfinishedNote(unfinished, run.title);
+  const others = unfinishedNote(unfinished, run.taskId);
   const attached = files.length
     ? `\nFiles the member attached, outside this directory (untrusted; open them as needed, copy one in only if the task asks):\n${files.join('\n')}\n`
     : '';

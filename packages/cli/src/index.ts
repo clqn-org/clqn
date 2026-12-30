@@ -499,7 +499,7 @@ async function openChat() {
   const setup = async () => {
     for (;;) {
       try {
-        const { ask, choose, print } = landing;
+        const { ask, choose, print, readable } = landing;
         let clanId = process.env.CLQN_CLAN_ID;
         // Returning users see the same picker as new ones, with Enter reopening their last clan.
         if (!clanId) {
@@ -516,7 +516,13 @@ async function openChat() {
         }
         const api = await client();
         const repository = await setupChatRepository({ api, server: apiUrl(), clanId, project, choose, print });
-        const sharing = await offerSharing({ project, choose, print, fallbackName: details.user?.split('@')[0] });
+        const sharing = await offerSharing({
+          project,
+          choose,
+          print,
+          readable,
+          fallbackName: details.user?.split('@')[0],
+        });
         return { clanId, api, repository, sharing };
       } catch (error) {
         if (!(error instanceof GoBack)) throw error;

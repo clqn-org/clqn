@@ -1,11 +1,21 @@
-import { compareWork, fetchMates, listMates, mateLabel, type Workspace, workspace } from './collisions.js';
-import { git } from './git.js';
+import { compareWork, fetchBase, fetchMates, listMates, mateLabel, workspace } from './collisions.js';
+import { git, localRepository } from './git.js';
 import { clip, plain } from './text.js';
 
 export interface OpenRequest {
   number: number;
   title: string;
   headSha: string;
+  branch: string;
+  baseBranch: string;
+  // The GitHub repository, as owner/name.
+  slug: string;
+}
+
+export interface RequestResult {
+  collisions: string[];
+  // What could not be compared, so nobody reads a gap as an all-clear.
+  unchecked: string[];
 }
 
 const shownFiles = 3;
@@ -21,34 +31,45 @@ export async function comparePullRequests(
   requests: OpenRequest[],
   signal?: AbortSignal,
   // Called as each request is finished, in the order given. Builds can make the whole round slow.
-  finished?: (headSha: string, collisions: string[]) => void,
-): Promise<Map<string, string[]>> {
-  const work = await workspace(project, signal);
-  await git(
-    work.root,
-    [
-      'fetch',
-      '--quiet',
-      '--no-tags',
-      '--no-write-fetch-head',
-      'origin',
-      '+refs/heads/clqn/*:refs/remotes/origin/clqn/*',
-    ],
-    signal,
+  finished?: (headSha: string, result: RequestResult) => void,
+): Promise<Map<string, RequestResult>> {
+  const found = await workspace(project, signal);
+  const sharing = Boolean(found.name && found.clone);
+  // Building runs code and unfinished work is private to those who share. Comparing published text needs neither.
+  const work = sharing ? found : { ...found, build: undefined };
+  await fetchBase(work, ['+refs/heads/clqn/*:refs/remotes/origin/clqn/*'], signal);
+  if (sharing) await fetchMates(work, 15_000, signal);
+  const here = await localRepository(project, signal).then(
+    ({ repository }) => repository,
+    () => undefined,
   );
-  await fetchMates(work, 15_000, signal);
+
+  const result = new Map<string, RequestResult>();
+  const report = (headSha: string, entry: RequestResult) => {
+    result.set(headSha, entry);
+    finished?.(headSha, entry);
+  };
   const heads: (OpenRequest & { tree: string })[] = [];
+  const missing: OpenRequest[] = [];
   for (const request of requests) {
-    const tree = await git(work.root, ['rev-parse', '--verify', `${request.headSha}^{tree}`], signal).catch(
-      () => undefined,
-    );
-    signal?.throwIfAborted();
-    // A head that is not on origin's task branches yet is compared on a later round.
-    if (tree) heads.push({ ...request, tree });
+    if (here && request.slug.toLowerCase() !== here)
+      report(request.headSha, { collisions: [], unchecked: [`this request is in ${plain(request.slug)}`] });
+    else if (request.baseBranch !== work.base)
+      report(request.headSha, { collisions: [], unchecked: [`this request targets ${plain(request.baseBranch)}`] });
+    else {
+      const tree = await git(work.root, ['rev-parse', '--verify', `${request.headSha}^{tree}`], signal).catch(
+        () => undefined,
+      );
+      signal?.throwIfAborted();
+      if (tree) heads.push({ ...request, tree });
+      else {
+        missing.push(request);
+        report(request.headSha, { collisions: [], unchecked: ['its latest commit is not on origin yet'] });
+      }
+    }
   }
-  const mates = work.name ? await listMates(work, signal) : [];
+  const mates = sharing ? await listMates(work, signal) : [];
   const base = `refs/remotes/origin/${work.base}`;
-  const result = new Map<string, string[]>();
   for (const head of heads) {
     const mine = { commit: head.headSha, tree: head.tree, name: `#${head.number}` };
     const others = [
@@ -60,23 +81,22 @@ export async function comparePullRequests(
           name: `#${other.number}`,
           who: `#${other.number} ${clip(plain(other.title), 40)}`,
         })),
-      // A worker's last snapshot is what its pull request was made from.
+      // A worker's last snapshot comes from the same branch as its pull request, so only other work is compared.
       ...mates
-        .filter(({ label }) => !heads.some(({ title }) => clip(plain(title), 80) === label))
+        .filter(({ branch }) => !heads.some((request) => request.branch === branch))
         .map((mate) => ({ commit: mate.commit, name: mate.name, who: `${mateLabel(mate)}, unfinished` })),
     ];
-    const lines: string[] = [];
+    const collisions: string[] = [];
+    const unchecked = missing.map((request) => `#${request.number} is not on origin yet`);
+    if (!work.build) unchecked.push(sharing ? 'builds, without a build command' : 'builds, while collisions are off');
     for (const other of others) {
-      const found = await compareWork(withoutBuildUnlessSharing(work), mine, other, signal);
-      if (found?.kind === 'conflict') lines.push(`Conflicts with ${other.who} in ${files(found.files)}`);
-      else if (found?.kind === 'build')
-        lines.push(`Breaks the build with ${other.who}: ${plain(found.output.split('\n')[0] ?? '')}`);
+      const comparison = await compareWork(work, mine, other, signal);
+      if (comparison?.kind === 'conflict') collisions.push(`Conflicts with ${other.who} in ${files(comparison.files)}`);
+      else if (comparison?.kind === 'build')
+        collisions.push(`Breaks the build with ${other.who}: ${plain(comparison.output.split('\n')[0] ?? '')}`);
+      else if (comparison && !unchecked.includes(comparison.reason)) unchecked.push(comparison.reason);
     }
-    result.set(head.headSha, lines);
-    finished?.(head.headSha, lines);
+    report(head.headSha, { collisions, unchecked });
   }
   return result;
 }
-
-// Building runs code, so it follows the member's choice to share. Comparing text needs no permission.
-const withoutBuildUnlessSharing = (work: Workspace): Workspace => (work.name ? work : { ...work, build: undefined });

@@ -339,23 +339,49 @@ test('a teammate who changes what a build runs or installs never gets it run her
   assert.equal(await exists(marker), false);
 });
 
-test('build settings that arrive through a newer base branch are not built either', async (t) => {
-  const f = await sharedRepository(t, project);
+test('build settings from the current base branch can be built, but not a teammate’s own', async (t) => {
+  const f = await sharedRepository(t, {
+    ...project,
+    'evil.mjs': 'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.MARKER, "");\n',
+  });
+  process.env.MARKER = join(f.root, 'ran');
   const bob = await f.person('bob', 'node check.mjs');
   await f.write(bob.root, caller);
-  await f.write(f.seed, { 'package.json': '{ "private": true, "dependencies": { "new": "1.0.0" } }\n' });
-  await git(f.seed, 'commit', '-am', 'add a dependency');
+  await f.write(f.seed, { 'package.json': '{ "private": true, "reviewed": true }\n' });
+  await git(f.seed, 'commit', '-am', 'reviewed change');
   await git(f.seed, 'push', 'origin', 'HEAD:main');
   // Alice starts from the newer branch and does not change package.json herself.
   const alice = await f.person('alice');
-  await f.write(alice.root, { 'use-ann.mjs': 'export {};\n' });
+  await f.write(alice.root, changed);
   await checkCollisions(alice);
-  const { collisions, notes, mates } = await checkCollisions(bob);
-  assert.deepEqual(mates[0]?.files, ['use-ann.mjs']);
+  const { collisions, notes } = await checkCollisions(bob);
+  assert.deepEqual(notes, []);
+  assert.deepEqual(
+    collisions.map(({ kind, with: { name } }) => [kind, name]),
+    [['build', 'alice']],
+  );
+  await f.write(alice.root, { 'package.json': '{ "scripts": { "typecheck": "node evil.mjs" } }\n' });
+  await checkCollisions(alice);
+  const second = await checkCollisions(bob);
+  assert.deepEqual(second.collisions, []);
+  assert.match(second.notes.join(), /alice brings changed build settings/);
+  assert.equal(await exists(process.env.MARKER), false);
+});
+
+test('a build that has not started is dropped when sharing is turned off elsewhere', async (t) => {
+  const f = await sharedRepository(t, project);
+  const alice = await f.person('alice');
+  const bob = await f.person('bob', 'node check.mjs');
+  await f.write(alice.root, changed);
+  await checkCollisions(alice);
+  await f.write(bob.root, caller);
+  await checkCollisions({ ...bob, build: undefined });
+  await turnSharingOff(bob);
+  // Settings read before sharing was turned off, as a check in progress would have.
+  await git(bob.root, 'fetch', 'origin', '+refs/clqn/wip/*:refs/clqn/wip/*');
+  const { collisions } = await checkCollisions(bob);
   assert.deepEqual(collisions, []);
-  assert.match(notes.join(), /origin\/main brings changed build settings/);
-  assert.match(notes.join(), /alice brings changed build settings/);
-  assert.equal(await exists(join(bob.commonDir, 'clqn', 'builds.json')), false, 'nothing was built');
+  assert.equal(await exists(join(bob.commonDir, 'clqn', 'builds.json')), false);
 });
 
 test('builds run without credentials and use the copy of workspace packages, even from a linked worktree', async (t) => {

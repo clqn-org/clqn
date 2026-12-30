@@ -40,6 +40,7 @@ import {
   settingsFields,
   settingsLines,
   settingText,
+  sharingFrame,
   threaded,
   transcriptColumns,
   workerModelsField,
@@ -170,6 +171,8 @@ export async function runChat(
   let paste: string | undefined;
   let metrics: { window: ChatMetricsWindow; data?: ChatMetrics; at: number } | undefined;
   let reviews: { selected?: string } | undefined;
+  // What turning on collision warnings would share, while the member decides.
+  let sharing: { terms: string; readable: boolean } | undefined;
   // The running task whose stop waits for y/n, and where the sidebar's Stop labels were last drawn.
   let stopping: ChatRun | undefined;
   let stopTargets: StopTarget[] = [];
@@ -348,6 +351,12 @@ export async function runChat(
         comparing: options?.collisions?.comparing(),
         notice,
       });
+    if (sharing) {
+      const page = sharingFrame({ columns: columns(), rows: rows(), color, terms: sharing.terms });
+      sharing.readable = page.readable;
+      pageLinks = [];
+      frame = page;
+    }
     // Draw in one write to keep polling from moving the input cursor or scrolling the shell.
     const screen = frame.lines.map((line, index) => `\x1b[${index + 1};1H\x1b[2K${line}`).join('');
     const cursor = frame.cursor ? `\x1b[${frame.cursor.row + 1};${frame.cursor.column + 1}H\x1b[?25h` : '';
@@ -391,7 +400,14 @@ export async function runChat(
         .sort(
           (a, b) => Number(pullRequestKey(b) === reviews?.selected) - Number(pullRequestKey(a) === reviews?.selected),
         )
-        .map(({ title, repository }) => ({ title, number: repository.prNumber, headSha: repository.headSha })),
+        .map(({ title, repository: { prNumber, headSha, branch, baseBranch, slug } }) => ({
+          title,
+          number: prNumber,
+          headSha,
+          branch,
+          baseBranch,
+          slug,
+        })),
     );
   }
 
@@ -670,14 +686,19 @@ export async function runChat(
     }
   }
 
-  async function toggleCollisions() {
+  // Turning on shows the terms first. The answer comes from sharingKey.
+  async function toggleCollisions(agreed = false) {
     const collisions = options?.collisions;
     const on = collisions?.enabled();
     if (busy || !collisions || on === undefined || columns() < 28 || rows() < 12) return;
     busy = true;
-    notice = on ? 'Turning collisions off…' : 'Turning collisions on…';
-    draw();
     try {
+      if (!on && !agreed) {
+        sharing = { terms: await collisions.terms(), readable: false };
+        return;
+      }
+      notice = on ? 'Turning collisions off…' : 'Turning collisions on…';
+      draw();
       notice = await collisions.set(!on);
     } catch (error) {
       notice = help(error);
@@ -951,6 +972,15 @@ export async function runChat(
     }
   }
 
+  function sharingKey(text: string, key: Key) {
+    const readable = sharing?.readable;
+    if (key.name === 'escape' || /^n$/i.test(text)) sharing = undefined;
+    else if (!key.ctrl && !key.meta && /^y$/i.test(text) && readable) {
+      sharing = undefined;
+      void toggleCollisions(true);
+    }
+  }
+
   function reviewKey(text: string, key: Key) {
     if (!reviews) return;
     if (key.name === 'escape' || key.name === 'f6') {
@@ -996,7 +1026,8 @@ export async function runChat(
     // macOS sends F-keys to brightness and volume unless fn is held, so each has a Ctrl alternative.
     const fKey = key.ctrl ? ctrlShortcuts[key.name ?? ''] : undefined;
     if (fKey) key = { ...key, ctrl: false, name: fKey };
-    if (metrics) {
+    if (sharing) sharingKey(text ?? '', key);
+    else if (metrics) {
       if (key.name === 'escape' || key.name === 'f5') metrics = undefined;
       else if (key.name === 't' || key.name === 'tab') {
         metrics = { window: metrics.window === '24h' ? '7d' : '24h', at: 0 };

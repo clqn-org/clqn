@@ -15,6 +15,8 @@ export interface CollisionWatch {
   latest(): Check | undefined;
   // Compares the latest files.
   refresh(): Promise<void>;
+  // Ends a check in progress and forgets the last one, for when sharing is turned on or off.
+  reset(): void;
   // A warning this worker has not had yet.
   next(): string | undefined;
   // Marks the last warning from next as delivered, so it is not repeated.
@@ -55,6 +57,7 @@ export function watchCollisions(options: WatchOptions): CollisionWatch {
         })
       );
     });
+  let round = new AbortController();
   let latest: Check | undefined;
   let running: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -63,8 +66,11 @@ export function watchCollisions(options: WatchOptions): CollisionWatch {
   let warnings = 0;
 
   const check = async () => {
+    const current = round;
     try {
-      latest = await run(signal);
+      const result = await run(AbortSignal.any([signal, current.signal]));
+      if (current !== round) return;
+      latest = result;
       // A collision that was resolved is reported again if it comes back.
       const present = new Set(latest?.collisions.flatMap(collisionKeys));
       told = new Set([...told].filter((key) => present.has(key)));
@@ -90,6 +96,11 @@ export function watchCollisions(options: WatchOptions): CollisionWatch {
       // A check already running may have read the files before the last edit.
       await running;
       await start();
+    },
+    reset() {
+      round.abort();
+      round = new AbortController();
+      latest = undefined;
     },
     next() {
       if (warnings >= warningLimit) return undefined;

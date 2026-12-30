@@ -119,6 +119,8 @@ export interface LandingView {
 
 // Wordmark on top, then a box with the logo and local context on the left and the setup flow on the right.
 export type LandingFrame = Frame & {
+  // Undefined when the terminal is too small to show a prompt at all.
+  promptFits?: boolean;
   links: { row: number; column: number; size: number; url: string }[];
   history?: { offset: number; max: number; pageSize: number };
 };
@@ -257,6 +259,8 @@ export function landingFrame(view: LandingView): LandingFrame {
     lines: shownLines,
     links: linkTargets(shownLines),
     history: { offset, max, pageSize },
+    // Whether the whole question and its choices are on screen.
+    promptFits: input.length <= height,
     ...(cursor ? { cursor } : {}),
   };
 }
@@ -301,6 +305,8 @@ export interface Landing {
   ask(question: string, options?: { back?: boolean }): Promise<string>;
   // A menu picked with ↑↓ and Enter; resolves with the chosen index.
   choose(question: string, choices: string[], options?: { back?: boolean; selected?: number }): Promise<number>;
+  // Whether this question and its choices would fit on screen right now.
+  readable(question: string, choices: string[]): boolean;
   print(text: string): void;
   update(details: { user?: string; repository?: string }): void;
   // Shows the GitHub device code in the flow until the returned function is called.
@@ -333,6 +339,19 @@ export function openLanding(details: { user?: string; directory: string; reposit
   let pageSize = 0;
   const readMouse = mouseReportReader(scrollBy, (column, row) => openLinkAt(targets, column, row));
 
+  function render(lines: string[], shown: LandingView['prompt']) {
+    return landingFrame({
+      columns: stdout.columns || 80,
+      rows: stdout.rows || 24,
+      color: !('NO_COLOR' in process.env) && process.env.TERM !== 'dumb',
+      links: process.env.TERM !== 'dumb',
+      ...state,
+      log: lines,
+      prompt: shown,
+      scroll,
+    });
+  }
+
   function draw() {
     if (closed) return;
     const loginLines = login
@@ -348,16 +367,7 @@ export function openLanding(details: { user?: string; directory: string; reposit
         ]
       : [];
     const rows = stdout.rows || 24;
-    const frame = landingFrame({
-      columns: stdout.columns || 80,
-      rows,
-      color: !('NO_COLOR' in process.env) && process.env.TERM !== 'dumb',
-      links: process.env.TERM !== 'dumb',
-      ...state,
-      log: [...log, ...loginLines],
-      prompt,
-      scroll,
-    });
+    const frame = render([...log, ...loginLines], prompt);
     targets = frame.links;
     scroll = frame.history?.offset ?? scroll;
     pageSize = frame.history?.pageSize ?? 0;
@@ -469,6 +479,7 @@ export function openLanding(details: { user?: string; directory: string; reposit
         };
         draw();
       }),
+    readable: (question, choices) => render(log, { question, answer: '', choices, selected: 0 }).promptFits === true,
     print(text) {
       if (answered) {
         log.length = 0;
