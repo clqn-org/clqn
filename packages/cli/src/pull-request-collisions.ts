@@ -1,4 +1,13 @@
-import { compareWork, fetchBase, fetchMates, listMates, mateLabel, workspace } from './collisions.js';
+import {
+  alreadyIncludes,
+  compareWork,
+  fetchBase,
+  fetchMates,
+  listMates,
+  type Mate,
+  mateLabel,
+  workspace,
+} from './collisions.js';
 import { git, localRepository } from './git.js';
 import { clip, plain } from './text.js';
 
@@ -68,7 +77,18 @@ export async function comparePullRequests(
       }
     }
   }
-  const mates = sharing ? await listMates(work, signal) : [];
+  const mates: Mate[] = [];
+  for (const mate of sharing ? await listMates(work, signal) : []) {
+    // A worker's last snapshot is usually what its pull request was made from, or older. Only what was added to the
+    // branch after that is more unfinished work.
+    const head = heads.find(({ branch }) => branch === mate.branch);
+    if (head) {
+      const made = await git(work.root, ['show', '--no-patch', '--format=%ct', head.headSha], signal);
+      if (mate.updatedAt <= Number(made) * 1000) continue;
+      if (await alreadyIncludes(work, { commit: head.headSha, tree: head.tree }, mate.commit, signal)) continue;
+    }
+    mates.push(mate);
+  }
   const base = `refs/remotes/origin/${work.base}`;
   for (const head of heads) {
     const mine = { commit: head.headSha, tree: head.tree, name: `#${head.number}` };
@@ -81,9 +101,8 @@ export async function comparePullRequests(
           name: `#${other.number}`,
           who: `#${other.number} ${clip(plain(other.title), 40)}`,
         })),
-      // A worker's last snapshot comes from the same branch as its pull request, so only other work is compared.
       ...mates
-        .filter(({ branch }) => !heads.some((request) => request.branch === branch))
+        .filter(({ branch }) => branch !== head.branch)
         .map((mate) => ({ commit: mate.commit, name: mate.name, who: `${mateLabel(mate)}, unfinished` })),
     ];
     const collisions: string[] = [];

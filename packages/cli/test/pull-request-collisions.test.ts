@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { checkCollisions, sharingWorkspace, turnSharingOff } from '../src/collisions.js';
 import { comparePullRequests } from '../src/pull-request-collisions.js';
 import { exists, git, sharedRepository } from './shared-repository.js';
@@ -75,8 +76,30 @@ test('a pull request is compared with unfinished work, except the branch it was 
   ]);
 });
 
+test('newer work on a pull request’s own branch is compared with the other pull requests', async (t) => {
+  const f = await sharedRepository(t);
+  const leader = await f.person('leader');
+  const first = await pullRequest(f, 1, 'Reword the start', { 'shared.txt': 'FIRST\ntwo\nthree\n' });
+  const second = await pullRequest(f, 2, 'Reword the end', { 'shared.txt': 'one\ntwo\nSECOND\n' });
+  const task = join(f.root, 'task');
+  await git(leader.root, 'fetch', 'origin');
+  await git(leader.root, 'worktree', 'add', '--no-track', '-b', first.branch, task, `origin/${first.branch}`);
+  const compare = async () => {
+    const result = await comparePullRequests(leader.root, [first, second]);
+    return [first, second].map(({ headSha }) => result.get(headSha)?.collisions);
+  };
+  // Snapshot times have whole seconds, like commits.
+  await delay(1100);
+  await f.write(task, { 'shared.txt': 'FIRST\ntwo\nthree\n' });
+  await checkCollisions((await sharingWorkspace(task))!, { label: 'Reword the start' });
+  assert.deepEqual(await compare(), [[], []], 'the same work as the pull request');
+  await f.write(task, { 'shared.txt': 'FIRST\ntwo\nALSO FIRST\n' });
+  await checkCollisions((await sharingWorkspace(task))!, { label: 'Reword the start' });
+  assert.deepEqual(await compare(), [[], ['Conflicts with leader (Reword the start), unfinished in shared.txt']]);
+});
+
 test('without sharing, only published text is compared: no builds, no unfinished work, no merge programs', async (t) => {
-  const f = await sharedRepository(t, { ...project, '.gitattributes': '*.mjs merge=custom\n' });
+  const f = await sharedRepository(t, { ...project, '.gitattributes': 'check.mjs merge=custom\n' });
   const bob = await f.person('bob');
   await f.write(bob.root, { 'greet.mjs': 'export const greet = () => "bob";\n' });
   await checkCollisions(bob);
@@ -84,6 +107,8 @@ test('without sharing, only published text is compared: no builds, no unfinished
   await turnSharingOff(leader);
   const marker = join(f.root, 'driver-ran');
   await git(leader.root, 'config', 'merge.custom.driver', `touch "${marker.replaceAll('\\', '/')}"`);
+  // Attributes of this clone alone count too.
+  await f.write(leader.root, { '.git/info/attributes': 'greet.mjs merge=custom\n' });
   const first = await pullRequest(f, 1, 'Pass greet an object', signature);
   const second = await pullRequest(f, 2, 'Greet Bob', caller);
   const third = await pullRequest(f, 3, 'Shout', { 'greet.mjs': 'export const greet = (name) => "HELLO " + name;\n' });
