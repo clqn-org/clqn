@@ -52,6 +52,21 @@ test('overlapping uncommitted edits are found without touching either checkout',
   assert.equal(await git(f.remote, 'branch', '--list'), '* main', 'snapshots are not branches');
 });
 
+test('an edit in the same second as a checkout is seen later, even when the size stays the same', async (t) => {
+  const f = await sharedRepository(t);
+  const bob = await f.person('bob');
+  const file = join(bob.root, 'shared.txt');
+  const second = Math.floor(Date.now() / 1000) - 60;
+  await utimes(file, second, second);
+  await git(bob.root, 'update-index', '--refresh');
+  await writeFile(file, 'one\nBOB\nthree\n');
+  await utimes(file, second, second);
+  await utimes(join(bob.gitDir, 'index'), second, second);
+  // Changing a file also sets a time nobody can choose, so leave that one out.
+  await git(bob.root, 'config', 'core.trustctime', 'false');
+  assert.deepEqual((await checkCollisions(bob)).files, ['shared.txt']);
+});
+
 test('separate edits do not collide, and a resolved collision clears', async (t) => {
   const f = await sharedRepository(t, { 'other.txt': 'other\n' });
   const alice = await f.person('alice');
