@@ -1,6 +1,7 @@
 import { type Actor, ApiError } from '@clqn/shared';
 import { Hono } from 'hono';
 import { requestId } from 'hono/request-id';
+import { routePath } from 'hono/route';
 import { hashToken, type WorkspaceStore } from './db/store.js';
 import type { WorkspaceDb } from './lib/access.js';
 import { requirePersonal } from './lib/access.js';
@@ -105,7 +106,7 @@ export function createApp(
         error: error.name,
         requestId: id,
         method: c.req.method,
-        route: c.req.routePath,
+        route: routePath(c),
       }),
     );
     return c.json(
