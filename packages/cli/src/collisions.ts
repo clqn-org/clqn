@@ -286,8 +286,20 @@ export async function alreadyIncludes(
   return !merged.conflict && merged.tree === whole.tree;
 }
 
-// Whether two pieces of work collide. Undefined when they fit together.
+// Whether two pieces of work collide. Undefined when they fit together. Work that this machine cannot compare, such as
+// a file name it does not accept, is reported and never hides what is known about everyone else's.
 export async function compareWork(
+  ...[work, mine, other, signal]: Parameters<typeof compare>
+): Promise<Comparison | undefined> {
+  try {
+    return await compare(work, mine, other, signal);
+  } catch {
+    signal?.throwIfAborted();
+    return { kind: 'skipped', reason: `${other.name} could not be fully compared on this machine` };
+  }
+}
+
+async function compare(
   work: Workspace,
   // A name marks work that is not this member's own, so its build settings are checked too.
   mine: { commit: string; tree: string; name?: string | undefined },

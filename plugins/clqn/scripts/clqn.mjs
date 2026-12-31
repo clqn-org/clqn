@@ -3592,7 +3592,7 @@ var clip = (text2, limit) => width(text2) <= limit ? text2 : `${take(text2, limi
 var timeout = 5 * 60 * 1e3;
 var outputLimit = 256 * 1024;
 var remembered = 100;
-var buildInputs = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|\.yarnrc\.yml|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.pnpmfile\.cjs|bun\.lockb?|\.npmrc|Cargo\.toml|Cargo\.lock|build\.rs|go\.mod|go\.sum|(GNU)?[Mm]akefile|pyproject\.toml|setup\.py|node_modules)$|(^|\/)(node_modules|\.cargo|\.yarn)\//;
+var buildInputs = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|\.yarnrc(\.yml)?|\.pnp\.c?js|\.pnp\.loader\.mjs|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.pnpmfile\.[cm]?js|bun\.lockb?|bunfig\.toml|\.npmrc|Cargo\.toml|Cargo\.lock|build\.rs|rust-toolchain(\.toml)?|go\.mod|go\.sum|go\.work|(GNU)?[Mm]akefile|pyproject\.toml|setup\.py|node_modules)$|(^|\/)(node_modules|\.cargo|\.yarn)\//iu;
 var buildVariable = /^(PATH|PATHEXT|HOME|USER|USERNAME|LOGNAME|SHELL|LANG|LC_\w+|TZ|TEMP|TMP|TMPDIR|OS|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|ALLUSERSPROFILE|PROGRAMFILES.*|COMMONPROGRAMFILES.*|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|NUMBER_OF_PROCESSORS|PROCESSOR_\w+|XDG_\w+_HOME|JAVA_HOME|ANDROID_HOME|GOPATH|GOROOT|CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN|PNPM_HOME|COREPACK_HOME|VOLTA_HOME|NVM_\w+|FNM_\w+)$/i;
 var isBuildInput = (file) => buildInputs.test(file);
 async function detectBuild(root) {
@@ -3934,7 +3934,15 @@ var consented = (work) => access2(consentPath(work)).then(
   () => true,
   () => false
 );
-async function compareWork(work, mine, other, signal) {
+async function compareWork(...[work, mine, other, signal]) {
+  try {
+    return await compare(work, mine, other, signal);
+  } catch {
+    signal?.throwIfAborted();
+    return { kind: "skipped", reason: `${other.name} could not be fully compared on this machine` };
+  }
+}
+async function compare(work, mine, other, signal) {
   const merged = await merge(work, mine.commit, other.commit, signal);
   if (merged.conflict) return { kind: "conflict", files: merged.files };
   if (!work.build) return void 0;

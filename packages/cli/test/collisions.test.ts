@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { exec, execFile } from 'node:child_process';
 import { mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { sourceNodeArgs } from '../../../scripts/test-node.js';
-import { buildTree, detectBuild } from '../src/collision-build.js';
+import { buildTree, detectBuild, isBuildInput } from '../src/collision-build.js';
 import {
   type Check,
   checkCollisions,
@@ -340,6 +340,39 @@ test('a teammate who changes what a build runs or installs never gets it run her
   assert.deepEqual(collisions, []);
   assert.match(notes.join(), /alice brings changed build settings or dependencies/);
   assert.equal(await exists(marker), false);
+});
+
+test('build settings are recognized however their names are written', () => {
+  for (const file of [
+    '.NPMRC',
+    'Package.json',
+    'package.j\u017fon',
+    'app/Node_Modules/.bin/tsc',
+    '.yarnrc',
+    '.pnp.cjs',
+  ])
+    assert.equal(isBuildInput(file), true, file);
+  for (const file of ['src/package.ts', 'docs/npmrc.md', 'src/makefile.ts'])
+    assert.equal(isBuildInput(file), false, file);
+});
+
+test('work that cannot be compared here does not hide collisions with anyone else', async (t) => {
+  const f = await sharedRepository(t, project);
+  const alice = await f.person('alice');
+  const bob = await f.person('bob', 'node check.mjs');
+  await f.write(alice.root, { 'shared.txt': 'one\nALICE\nthree\n' });
+  await checkCollisions(alice);
+  // Git refuses to check this name out.
+  const blob = await git(alice.root, 'rev-parse', 'HEAD:shared.txt');
+  const listing = join(f.root, 'listing');
+  await writeFile(listing, `${await git(alice.root, 'ls-tree', 'HEAD')}\n100644 blob ${blob}\t.git\n`);
+  const tree = await promisify(exec)(`git mktree < "${listing}"`, { cwd: alice.root });
+  const commit = await git(alice.root, 'commit-tree', tree.stdout.trim(), '-p', 'HEAD', '-m', 'odd');
+  await git(alice.root, 'push', 'origin', `${commit}:refs/clqn/wip/odd/11111111-22222222`);
+  await f.write(bob.root, { 'shared.txt': 'one\nBOB\nthree\n' });
+  const check = await checkCollisions(bob);
+  assert.deepEqual(conflicts(check), [{ kind: 'conflict', name: 'alice', files: ['shared.txt'] }]);
+  assert.match(check.notes.join(), /odd could not be fully compared/);
 });
 
 test('build settings from the current base branch can be built, but not a teammate’s own', async (t) => {
