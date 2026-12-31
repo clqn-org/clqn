@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import type { Writable } from 'node:stream';
 import { ApiError, type ChatFollowups, type WorkerCommands } from '@clqn/shared';
 import { agentOutput, codexSandbox, type Runtime } from './agent-session.js';
+import type { CollisionWatch } from './collision-watch.js';
 import type { WorkerSource } from './worker-models.js';
 import { workerProviderId } from './worker-providers.js';
 
@@ -28,9 +29,14 @@ interface WorkerSessionOptions {
   overLimit?: ((tokens: number) => boolean) | undefined;
   // Aborted when other usage puts the member over their token limit.
   limit?: AbortSignal | undefined;
+  // Warns the worker when its unfinished work collides with someone else's.
+  collisions?: Pick<CollisionWatch, 'refresh' | 'next' | 'sent'> | undefined;
+  // The longest a finished worker waits for its last comparison.
+  reviewLimit?: number | undefined;
 }
 
 const pollInterval = 1000;
+const reviewLimit = 3 * 60 * 1000;
 const object = (value: unknown): Json =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : {};
 const str = (value: unknown) => (typeof value === 'string' ? value : undefined);
@@ -298,6 +304,9 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
   let polling = false;
   let after = 0;
   let idleRevision = 0;
+  // The last finished turn whose work was compared with teammates', and the one being compared.
+  let reviewed = -1;
+  let reviewing = -1;
   let error: string | undefined;
   let ending = false;
   let finished = false;
@@ -318,6 +327,20 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
   };
   const session = runtime === 'claude' ? claudeSession(write, idle, fail) : codexSession(options, write, idle, fail);
 
+  async function review(collisions: Pick<CollisionWatch, 'refresh'>, revision: number) {
+    reviewing = revision;
+    let deadline: NodeJS.Timeout | undefined;
+    await Promise.race([
+      collisions.refresh().catch(() => undefined),
+      new Promise((done) => {
+        deadline = setTimeout(done, options.reviewLimit ?? reviewLimit);
+      }),
+    ]);
+    clearTimeout(deadline);
+    reviewed = revision;
+    void check();
+  }
+
   async function check() {
     if (polling || ending || finished || error) return;
     clearTimeout(timer);
@@ -330,7 +353,21 @@ export function runWorkerSession(options: WorkerSessionOptions): Promise<{ ok: b
       if (page.messages.length) {
         const { id } = page.messages.at(-1)!;
         if (await session.send(followupPrompt(page.messages), id)) after = page.next;
-      } else if (revision === idleRevision && !session.busy()) {
+        return;
+      }
+      if (options.collisions) {
+        const warning = options.collisions.next();
+        if (warning) {
+          if (await session.send(warning, randomUUID())) options.collisions.sent();
+          return;
+        }
+        // Compare the finished work once more before ending. Updates still arrive meanwhile.
+        if (revision === idleRevision && !session.busy() && reviewed !== revision) {
+          if (reviewing !== revision) void review(options.collisions, revision);
+          return;
+        }
+      }
+      if (revision === idleRevision && !session.busy()) {
         // Recheck after the runtime goes idle. An earlier in-flight read could miss a follow-up.
         ending = true;
         child.stdin?.end();

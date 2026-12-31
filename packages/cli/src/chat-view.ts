@@ -2,6 +2,7 @@ import { type ChatMessage, type ChatSettings, type ChatState, defaultPlannerLimi
 
 import type { AgentChoices } from './agent-runner.js';
 import { type Runtime, runtimeNames } from './agent-session.js';
+import type { Unfinished } from './collisions.js';
 import { markdownLines } from './markdown.js';
 import { terminalSizeNotice } from './terminal.js';
 import { cells, characters, clip, type Paint, pad, painter, plain, take, width } from './text.js';
@@ -95,6 +96,8 @@ interface SettingsView {
   // The clan name being typed in the leader-only Delete clan row; undefined hides the row.
   deleteText?: string | undefined;
   backupHosting?: boolean | undefined;
+  // Whether this clone shares unfinished work; undefined hides the row.
+  collisions?: boolean | undefined;
   field: number;
   // Caret position, in characters, within the selected text row; undefined means the end.
   caret?: number | undefined;
@@ -119,6 +122,8 @@ interface View {
   approval: number;
   approvalFocused: boolean;
   hasPullRequests?: boolean;
+  // Work that is not merged yet, in clones that share it.
+  unfinished?: Unfinished[] | undefined;
   reply?: ChatMessage | undefined;
   notice?: string | undefined;
   // Running tasks this member can stop, with when this machine started each.
@@ -244,6 +249,7 @@ export const plannerLimitField = 11;
 export const orchestratorModelField = 12;
 export const workerModelsField = 13;
 export const hostAgentField = 14;
+export const collisionsField = 15;
 // Claude Code's short names follow the newest model in each family, so this list does not go stale.
 // Blank keeps the CLI's default.
 export const claudeModelAliases = ['', 'opus', 'sonnet', 'haiku', 'fable'];
@@ -258,6 +264,7 @@ export const settingsGroups = (
   hasPlanner = false,
   hasOrchestratorModel = false,
   hasWorkerModels = false,
+  hasCollisions = false,
 ) => [
   [
     0,
@@ -270,6 +277,7 @@ export const settingsGroups = (
     ...(hasOrchestratorModel ? [hostAgentField, orchestratorModelField] : []),
     ...(hasPlanner ? [plannerLimitField] : []),
     ...(hasBackup ? [backupHostingField] : []),
+    ...(hasCollisions ? [collisionsField] : []),
   ],
   [hasInvite ? 7 : 6],
   [...(hasInvite ? [6] : []), ...(hasDelete ? [deleteClanField] : []), hasInvite ? 8 : 7],
@@ -318,6 +326,7 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     settings.plannerText !== undefined,
     runtime !== undefined,
     settings.agents?.workerModels !== undefined,
+    settings.collisions !== undefined,
   );
   const fields = groups.flat();
   const rows: Record<number, [label: string, value: string, placeholder?: string, suffix?: string]> = {
@@ -339,6 +348,7 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     ],
     [plannerLimitField]: ['Planner limit', settings.plannerText ?? '', String(defaultPlannerLimit)],
     [backupHostingField]: ['Backup hosting', settings.backupHosting ? 'On' : 'Off'],
+    [collisionsField]: ['Collisions', settings.collisions ? 'On' : 'Off'],
     ...(hasInvite ? { 6: ['Invite', settings.inviteText ?? '', 'Type an email'] } : {}),
     [deleteClanField]: ['Delete clan', settings.deleteText ?? '', 'Type the clan name'],
     [hasInvite ? 7 : 6]: [settings.action, ''],
@@ -353,17 +363,21 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
         ? 'Type this clan’s name and press Enter to delete it for every member. This cannot be undone.'
         : settings.field === backupHostingField
           ? 'Press Enter to allow or stop backup hosting on this device.'
-          : settings.field === plannerLimitField
-            ? `Enter a maximum for the clan. Blank uses ${defaultPlannerLimit}, fewer on low memory.`
-            : settings.field === hostAgentField
-              ? 'Press ←→ to choose which agent CLI hosts the orchestrator. Saving applies to new turns.'
-              : settings.field === orchestratorModelField
-                ? runtime === 'claude'
-                  ? `A stronger reasoning model is recommended. ${typing ? 'Type a model ID, or clear it to pick with ←→.' : '←→ to pick, or type a model ID.'}`
-                  : 'A stronger reasoning model is recommended. Type a model ID, or leave it blank for your Codex default.'
-                : settings.field === workerModelsField
-                  ? 'Enter comma-separated source:model IDs, such as deepseek:deepseek-flash. Blank turns configured workers off.'
-                  : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
+          : settings.field === collisionsField
+            ? settings.collisions
+              ? 'Press Enter to stop sharing and remove your unfinished work from origin.'
+              : 'Press Enter to see what finding conflicting work early would share, before you decide.'
+            : settings.field === plannerLimitField
+              ? `Enter a maximum for the clan. Blank uses ${defaultPlannerLimit}, fewer on low memory.`
+              : settings.field === hostAgentField
+                ? 'Press ←→ to choose which agent CLI hosts the orchestrator. Saving applies to new turns.'
+                : settings.field === orchestratorModelField
+                  ? runtime === 'claude'
+                    ? `A stronger reasoning model is recommended. ${typing ? 'Type a model ID, or clear it to pick with ←→.' : '←→ to pick, or type a model ID.'}`
+                    : 'A stronger reasoning model is recommended. Type a model ID, or leave it blank for your Codex default.'
+                  : settings.field === workerModelsField
+                    ? 'Enter comma-separated source:model IDs, such as deepseek:deepseek-flash. Blank turns configured workers off.'
+                    : 'Enter a whole number or none for unlimited; models comma-separated, blank for any.';
   const hintLines = wrap(hint, columns).map((line) => paint(line, 'muted'));
   // In the smallest terminals, show the rows around the selected one when they do not all fit.
   const shownRows = Math.max(1, Math.min(fields.length, room - (notice ? 1 : 0)));
@@ -410,6 +424,25 @@ export function settingsLines(settings: SettingsView, columns: number, paint: Pa
     ...(showHint ? hintLines : []),
     ...(notice ? [notice] : []),
   ];
+}
+
+// What turning on collision warnings means. A yes counts only while all of it is on screen.
+export function sharingFrame(view: { columns: number; rows: number; color: boolean; terms: string }) {
+  const { columns, rows } = view;
+  const paint = painter(view.color);
+  const lines = [
+    paint(clip('Turn on collision warnings?', columns), 'bold'),
+    '',
+    ...view.terms.split('\n').flatMap((paragraph) => [...wrap(paragraph, Math.max(1, columns)), '']),
+    paint('Y Turn on · N Back', 'warning'),
+  ];
+  const readable = columns >= 28 && lines.length <= rows;
+  return {
+    readable,
+    lines: readable
+      ? lines
+      : wrap('Enlarge the terminal to read what this shares. N goes back.', Math.max(1, columns)).slice(0, rows),
+  };
 }
 
 export function chatFrame(view: View): ChatFrame {
@@ -483,6 +516,17 @@ export function chatFrame(view: View): ChatFrame {
         ];
       })
     : [];
+  if (right && view.unfinished?.length) {
+    const share = view.unfinished;
+    activity.push(...(activity.length ? [''] : []), heading(`Unfinished work · ${share.length}`, right));
+    for (const { name: who, label, files, collides } of share) {
+      const amount = `${files.length} file${files.length === 1 ? '' : 's'}`;
+      const room = Math.max(1, right - width(amount) - 2);
+      activity.push(
+        `${paint(collides ? '!' : '·', collides ? 'warning' : 'muted')}${pad(clip(` ${plain(who)} · ${plain(label)}`, room), room)} ${paint(amount, collides ? 'warning' : 'muted')}`,
+      );
+    }
+  }
   const stops: StopTarget[] = [];
   const stopping = runs.find((run) => run.taskId === view.stopping && canStop(run));
   const pending = state?.approvals[view.approval];

@@ -1,0 +1,45 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "clqn",
+  "version": "0.5.0",
+  "description": "Warns your agent when a teammate's unfinished work collides with yours, before anyone commits. No server or account.",
+  "author": {
+    "name": "clqn",
+    "url": "https://clqn.org/"
+  },
+  "homepage": "https://clqn.org/",
+  "repository": "https://github.com/clqn-org/clqn",
+  "license": "MIT",
+  "keywords": [
+    "git",
+    "merge conflicts",
+    "teams",
+    "collaboration"
+  ],
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/codex.json",
+      "onboardingSkill": "./skills/setup/SKILL.md",
+      "interface": {
+        "displayName": "clqn",
+        "shortDescription": "Catch collisions with teammates before anyone commits",
+        "longDescription": "clqn compares your unfinished work with your teammates' through your own Git remote. Your agent hears about a conflict, or a build that breaks once both changes are combined, while there is still time to adjust. There is no server and no account, and it is off in every repository until you turn it on.",
+        "developerName": "clqn",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "websiteURL": "https://clqn.org/",
+        "defaultPrompt": [
+          "Set up clqn in this repository.",
+          "Does my work collide with anyone else's?",
+          "Pick up a teammate's unfinished work."
+        ],
+        "brandColor": "#FFAF87",
+        "composerIcon": "./assets/logo.png",
+        "logo": "./assets/logo.png"
+      }
+    }
+  }
+}

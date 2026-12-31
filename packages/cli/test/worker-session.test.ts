@@ -98,6 +98,121 @@ test('Claude receives updates during its turn and processes a final update befor
   assert.deepEqual(await result, { ok: true, output: { tokens: 17, text: 'Updated final result' } });
 });
 
+const finishTurn = (worker: Worker, ...uuids: unknown[]) =>
+  worker.event({
+    type: 'result',
+    result: 'Done',
+    user_message_uuids: uuids,
+    is_error: false,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+
+test('a finished worker is compared once more and hears about a collision before closing', async () => {
+  const worker = new Worker();
+  let found: string | undefined;
+  let reviews = 0;
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    updates: async (after) => ({ messages: [], next: after }),
+    collisions: {
+      async refresh() {
+        await setTimeout(20);
+        if (++reviews === 1) found = 'Collides with bob';
+      },
+      next: () => found,
+      sent: () => {
+        found = undefined;
+      },
+    },
+  });
+  finishTurn(worker, (await worker.received(0)).uuid);
+  const warned = await worker.received(1);
+  assert.match(JSON.stringify(warned.message), /Collides with bob/);
+  finishTurn(worker, warned.uuid);
+  assert.equal((await result).ok, true);
+  assert.equal(reviews, 2, 'every finished turn is compared once');
+  assert.equal(worker.input.length, 2);
+});
+
+test('a member’s update still reaches a worker while its finished work is being compared', async () => {
+  const worker = new Worker();
+  const update = { id: randomUUID(), sequence: 1, text: 'Also update the README' };
+  let queued: (typeof update)[] = [];
+  let slow = true;
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    async updates(after) {
+      const messages = queued.filter(({ sequence }) => sequence > after);
+      return { messages, next: messages.at(-1)?.sequence ?? after };
+    },
+    collisions: {
+      refresh() {
+        queued = [update];
+        return slow ? new Promise(() => undefined) : Promise.resolve();
+      },
+      next: () => undefined,
+      sent: () => undefined,
+    },
+  });
+  finishTurn(worker, (await worker.received(0)).uuid);
+  const followed = await worker.received(1);
+  assert.match(JSON.stringify(followed.message), /update the README/);
+  slow = false;
+  finishTurn(worker, followed.uuid);
+  assert.equal((await result).ok, true);
+});
+
+test('a comparison that never ends does not keep a finished worker open', async () => {
+  const worker = new Worker();
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    reviewLimit: 30,
+    updates: async (after) => ({ messages: [], next: after }),
+    collisions: { refresh: () => new Promise(() => undefined), next: () => undefined, sent: () => undefined },
+  });
+  finishTurn(worker, (await worker.received(0)).uuid);
+  assert.equal((await result).ok, true);
+});
+
+test('a collision found while a worker is busy reaches it mid-turn', async () => {
+  const worker = new Worker();
+  let warning: string | undefined;
+  const result = runWorkerSession({
+    child: worker.child,
+    runtime: 'claude',
+    prompt: 'Do the approved task',
+    log: worker.log,
+    pollInterval: 5,
+    updates: async (after) => ({ messages: [], next: after }),
+    collisions: {
+      refresh: async () => undefined,
+      next: () => warning,
+      sent: () => {
+        warning = undefined;
+      },
+    },
+  });
+  const start = await worker.received(0);
+  warning = 'Collides with bob';
+  const warned = await worker.received(1);
+  assert.equal(warned.priority, 'next');
+  finishTurn(worker, start.uuid, warned.uuid);
+  assert.equal((await result).ok, true);
+  assert.equal(worker.input.length, 2);
+});
+
 test('a Claude worker stopped mid-turn still reports the usage it streamed', async () => {
   const worker = new Worker();
   const result = runWorkerSession({

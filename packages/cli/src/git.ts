@@ -5,7 +5,7 @@ import { devNull } from 'node:os';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
-const execute = promisify(execFile);
+const executeFile = promisify(execFile);
 export interface RepositoryWork {
   slug: string;
   baseBranch: string;
@@ -28,35 +28,68 @@ export function redactOutput(text: string): string {
     .slice(-2000);
 }
 
-async function command(file: 'git' | 'gh', args: string[], cwd?: string, signal?: AbortSignal): Promise<string> {
+interface CommandOptions {
+  env?: NodeJS.ProcessEnv | undefined;
+  input?: string | undefined;
+  // Exit codes that are answers rather than failures, such as 1 from git merge-tree.
+  allow?: number[] | undefined;
+}
+
+async function execute(
+  file: 'git' | 'gh',
+  args: string[],
+  cwd?: string,
+  signal?: AbortSignal,
+  options: CommandOptions = {},
+): Promise<{ stdout: string; code: number }> {
+  const running = executeFile(file, args, {
+    ...(cwd ? { cwd } : {}),
+    ...(signal ? { signal } : {}),
+    encoding: 'utf8',
+    timeout: 120_000,
+    maxBuffer: 4 * 1024 * 1024,
+    windowsHide: true,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0', ...options.env },
+  });
+  if (options.input !== undefined) {
+    // An early exit closes the pipe. The exit code reports that failure.
+    running.child.stdin?.on('error', () => undefined);
+    running.child.stdin?.end(options.input);
+  }
   try {
-    const { stdout } = await execute(file, args, {
-      ...(cwd ? { cwd } : {}),
-      ...(signal ? { signal } : {}),
-      encoding: 'utf8',
-      timeout: 120_000,
-      maxBuffer: 4 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
-    });
-    return stdout.trim();
+    return { stdout: (await running).stdout, code: 0 };
   } catch (error) {
-    const failure = error as Error & { code?: string | number; stderr?: string };
+    const failure = error as Error & { code?: string | number; stdout?: string; stderr?: string };
+    if (typeof failure.code === 'number' && options.allow?.includes(failure.code))
+      return { stdout: failure.stdout ?? '', code: failure.code };
     if (failure.code === 'ENOENT')
       throw new Error(`${file} is required for repository commands; install it and make it available on PATH`);
     // Never echo process arguments. Stderr is shown, redacted, only when verbose output is requested.
-    const detail = process.env.CLQN_VERBOSE && failure.stderr ? `\n${redactOutput(failure.stderr)}` : '';
+    const detail =
+      process.env.CLQN_VERBOSE && failure.stderr
+        ? `
+${redactOutput(failure.stderr)}`
+        : '';
     throw new Error(
       `${file} ${args.find((arg) => !arg.startsWith('-') && !arg.includes('=')) ?? 'operation'} failed. Check repository access and local state.${detail}`,
     );
   }
 }
-const git = (cwd: string, args: string[], signal?: AbortSignal) =>
-  command(
+export const command = async (file: 'git' | 'gh', args: string[], cwd?: string, signal?: AbortSignal) =>
+  (await execute(file, args, cwd, signal)).stdout.trim();
+export const gitResult = (cwd: string, args: string[], signal?: AbortSignal, options?: CommandOptions) =>
+  execute(
     'git',
     ['-c', `core.hooksPath=${devNull}`, '-c', 'core.fsmonitor=false', '-c', 'protocol.ext.allow=never', ...args],
     cwd,
     signal,
+    options,
   );
+export const git = async (cwd: string, args: string[], signal?: AbortSignal, options?: CommandOptions) =>
+  (await gitResult(cwd, args, signal, options)).stdout.trim();
+// For commands run with -z. Names keep their exact characters, including leading and trailing spaces.
+export const gitFields = async (cwd: string, args: string[], signal?: AbortSignal, options?: CommandOptions) =>
+  (await gitResult(cwd, args, signal, options)).stdout.split('\0').filter(Boolean);
 
 function slug(value: string): string {
   if (!slugPattern.test(value) || value.endsWith('.git') || value.includes('..') || value.endsWith('/.'))
@@ -115,7 +148,7 @@ export async function localRepository(repoPath = '.', signal?: AbortSignal) {
 }
 
 // Read the branch that origin's HEAD points to, such as main, master, or develop.
-async function defaultBranch(root: string, signal?: AbortSignal): Promise<string> {
+export async function defaultBranch(root: string, signal?: AbortSignal): Promise<string> {
   const head = await git(root, ['ls-remote', '--symref', 'origin', 'HEAD'], signal);
   const branch = head.match(/^ref: refs\/heads\/(\S+)\tHEAD$/m)?.[1];
   if (!branch) throw new Error('Origin does not report a default branch');
@@ -182,7 +215,7 @@ export async function openTaskWorktree(input: { repoPath: string; worktreePath: 
   return { path, branch: input.repository.branch, baseSha: input.repository.baseSha };
 }
 
-async function unusedPath(path: string): Promise<string> {
+export async function unusedPath(path: string): Promise<string> {
   const absolute = resolve(path);
   try {
     await lstat(absolute);
@@ -204,7 +237,7 @@ async function unusedPath(path: string): Promise<string> {
   }
   throw new Error('Worktree path already exists; choose a new directory');
 }
-function inside(path: string, root: string): boolean {
+export function inside(path: string, root: string): boolean {
   const part = relative(root, path);
   return part === '' || (part !== '..' && !part.startsWith(`..${sep}`) && !isAbsolute(part));
 }

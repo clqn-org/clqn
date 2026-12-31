@@ -187,6 +187,68 @@ test('planning offers the models supported by the worker and allowed by its owne
   ]);
 });
 
+test('planning sees what other people are changing, but not the task’s own earlier work', async () => {
+  const taskId = randomUUID();
+  const mate = (label: string, files: string[]) => ({
+    name: 'ben',
+    label,
+    branch: label === 'own' ? `clqn/task-${taskId}` : label,
+    files,
+    collides: false,
+  });
+  const prompts: Record<string, unknown>[] = [];
+  for (const unfinished of [
+    undefined,
+    [mate('own', ['own.ts'])],
+    [
+      mate('own', ['own.ts']),
+      mate(
+        'login-fix',
+        Array.from({ length: 30 }, (_, index) => `${index}.ts`),
+      ),
+    ],
+  ]) {
+    const workId = randomUUID();
+    const tasks: Promise<void>[] = [];
+    createOrchestration(
+      randomUUID(),
+      Date.now,
+      () => {},
+      (task) => tasks.push(task),
+    ).update(
+      { pending: null, ready: [workId] },
+      [],
+      {
+        api: {
+          chatInbox: async () => ({
+            next: message(workId, 'Add rate limits'),
+            pickId: randomUUID(),
+            messages: [],
+            workItem: { id: workId, taskId, title: 'Add limits', status: 'queued' },
+          }),
+          listAgents: async () => ({ agents: [] }),
+          decideChat: async () => ({}),
+        } as unknown as ClqnClient,
+        leaseId: randomUUID(),
+        active: () => true,
+        unfinished: unfinished && (() => unfinished),
+        generate: async (_name, rules, prompt) => {
+          assert.match(rules, /inProgress, when present, lists files that people are changing now/);
+          prompts.push(JSON.parse(prompt));
+          return JSON.stringify({ action: 'reply', text: 'OK' });
+        },
+      },
+      null,
+    );
+    await Promise.all(tasks);
+  }
+  assert.equal('inProgress' in prompts[0]!, false);
+  assert.equal('inProgress' in prompts[1]!, false);
+  const [entry, ...rest] = prompts[2]!.inProgress as { who: string; work: string; files: string[] }[];
+  assert.deepEqual(rest, []);
+  assert.deepEqual([entry?.who, entry?.work, entry?.files.length], ['ben', 'login-fix', 15]);
+});
+
 test('two invalid router decisions prompt one clarification and release the next message', async () => {
   const clanId = randomUUID();
   const next = message(randomUUID(), 'Fix the broken links');

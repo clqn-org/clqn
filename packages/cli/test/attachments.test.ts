@@ -8,17 +8,18 @@ import { agentCommand, agentOutput } from '../src/agent-session.js';
 import { clipboardImage, droppedPaths, filesExist, readAttachment } from '../src/attachments.js';
 
 test('dropped files paste as paths, quoted or escaped, and other text stays text', () => {
-  assert.deepEqual(droppedPaths('/Users/me/My\\ Shot.png '), ['/Users/me/My Shot.png']);
-  assert.deepEqual(droppedPaths('\'/tmp/a b.PDF\' "/tmp/c.jpg"'), ['/tmp/a b.PDF', '/tmp/c.jpg']);
-  assert.deepEqual(droppedPaths('file:///tmp/a%20b.webp'), ['/tmp/a b.webp']);
+  const dropped = (text: string) => droppedPaths(text, 'linux');
+  assert.deepEqual(dropped('/Users/me/My\\ Shot.png '), ['/Users/me/My Shot.png']);
+  assert.deepEqual(dropped('\'/tmp/a b.PDF\' "/tmp/c.jpg"'), ['/tmp/a b.PDF', '/tmp/c.jpg']);
+  assert.deepEqual(dropped('file:///tmp/a%20b.webp'), ['/tmp/a b.webp']);
   const screenshot = '/var/folders/T/TemporaryItems/NSIRD_screencaptureui_A/Screenshot\\ at\\ 3.14.15\u202fPM.png';
-  assert.deepEqual(droppedPaths(screenshot), [
+  assert.deepEqual(dropped(screenshot), [
     '/var/folders/T/TemporaryItems/NSIRD_screencaptureui_A/Screenshot at 3.14.15\u202fPM.png',
   ]);
-  assert.deepEqual(droppedPaths('~/shot.gif'), [join(homedir(), 'shot.gif')]);
+  assert.deepEqual(dropped('~/shot.gif'), [`${homedir()}/shot.gif`]);
   assert.deepEqual(droppedPaths('"C:\\Users\\me\\shot.png"', 'win32'), ['C:\\Users\\me\\shot.png']);
   for (const text of ['fix /tmp/a.png', '/tmp/notes.txt', 'shot.png', "'/tmp/a.png", '', '   '])
-    assert.equal(droppedPaths(text), undefined, text);
+    assert.equal(dropped(text), undefined, text);
 });
 
 test('attachments read images and PDFs up to the size limit', async (t) => {

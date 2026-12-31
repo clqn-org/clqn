@@ -22,6 +22,8 @@ import {
   saveAgentProfile,
 } from './agent-session.js';
 import { runChat } from './chat.js';
+import { chatCollisions } from './chat-collisions.js';
+import { addCollisionCommands } from './collision-commands.js';
 import { hostedServer, preferredServer, readConfig, writeConfig } from './config.js';
 import { localRepository } from './git.js';
 import { removeGithubWebhook } from './github-hooks.js';
@@ -38,6 +40,7 @@ import {
   signIn,
   signOut,
 } from './setup.js';
+import { offerSharing } from './sharing.js';
 import { runSyncWatch } from './sync-watch.js';
 import { terminalText } from './terminal.js';
 
@@ -448,6 +451,8 @@ program
     });
   });
 
+addCollisionCommands(program, output);
+
 // The one interactive command: sign in if needed, pick or set up a clan, then open the chat.
 // Everything before joining a session, including its settings, runs on the full-screen landing page.
 async function openChat() {
@@ -494,7 +499,7 @@ async function openChat() {
   const setup = async () => {
     for (;;) {
       try {
-        const { ask, choose, print } = landing;
+        const { ask, choose, print, readable } = landing;
         let clanId = process.env.CLQN_CLAN_ID;
         // Returning users see the same picker as new ones, with Enter reopening their last clan.
         if (!clanId) {
@@ -511,7 +516,14 @@ async function openChat() {
         }
         const api = await client();
         const repository = await setupChatRepository({ api, server: apiUrl(), clanId, project, choose, print });
-        return { clanId, api, repository };
+        const sharing = await offerSharing({
+          project,
+          choose,
+          print,
+          readable,
+          fallbackName: details.user?.split('@')[0],
+        });
+        return { clanId, api, repository, sharing };
       } catch (error) {
         if (!(error instanceof GoBack)) throw error;
       }
@@ -524,7 +536,7 @@ async function openChat() {
     } finally {
       landing.close();
     }
-    const { clanId, api, repository } = chosen;
+    const { clanId, api, repository, sharing } = chosen;
     const syncController = new AbortController();
     let repositoryStatus = repository.sync ? 'Checking main…' : undefined;
     const sync =
@@ -550,21 +562,25 @@ async function openChat() {
           repositoryStatus = 'Main sync unavailable · retrying';
         },
       });
+    const collisions = chatCollisions({ project, enabled: sharing, fallbackName: details.user?.split('@')[0] });
     const agents = startAgentRunner({
       api,
       server: apiUrl(),
       clanId,
       project,
+      unfinished: collisions.unfinished,
     });
     let result: Awaited<ReturnType<typeof runChat>>;
     try {
       result = await runChat(api, clanId, agents, {
         repositoryStatus: () => repository.notice ?? repositoryStatus,
+        collisions,
         page: (view) => landingFrame({ ...view, links: process.env.TERM !== 'dumb', ...details, log: [] }),
         deleteClan: () => deleteClan(api, apiUrl(), clanId),
       });
     } finally {
       syncController.abort();
+      collisions.stop();
       await Promise.all([agents.stop(), sync]);
     }
     if (result === 'sign-out') console.log(await signOut(apiUrl()));

@@ -5,13 +5,13 @@ import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { devNull, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { ClqnClient } from '@clqn/shared';
 import { serve } from '@hono/node-server';
-import { sourceNodeArgs } from '../../../scripts/test-node.js';
+import { fakeProgram, installedProgram, noGitConfig, sourceNodeArgs } from '../../../scripts/test-node.js';
 import type { MainSyncResult } from '../../cli/src/git.js';
 import { runMcpSync } from '../../cli/src/mcp-sync.js';
 import { createApp } from '../src/app.js';
@@ -51,7 +51,7 @@ test('webhook sync acceptance: main notifications trigger Git fetches while idle
   const apiUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const api = new ClqnClient(apiUrl, leader.token);
 
-  const actualGit = (await execute('which', ['git'], { encoding: 'utf8' })).stdout.trim();
+  const actualGit = await installedProgram('git');
   const remote = join(root, 'remote.git');
   const personal = join(root, 'personal');
   const taskPath = join(root, 'active-task');
@@ -62,7 +62,7 @@ test('webhook sync acceptance: main notifications trigger Git fetches while idle
   const hookFile = join(root, 'hook.json');
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    GIT_CONFIG_GLOBAL: devNull,
+    GIT_CONFIG_GLOBAL: noGitConfig,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_AUTHOR_NAME: 'Test',
     GIT_AUTHOR_EMAIL: 'test@example.com',
@@ -97,10 +97,10 @@ test('webhook sync acceptance: main notifications trigger Git fetches while idle
   const taskStatus = await git(taskPath, ['status', '--porcelain=v1']);
   await git(personal, ['remote', 'set-url', 'origin', 'https://github.com/test/project.git']);
   await mkdir(bin);
-  await writeFile(
-    join(bin, 'git'),
-    `#!${process.execPath}
-const fs=require('node:fs'); const cp=require('node:child_process');
+  await fakeProgram(
+    bin,
+    'git',
+    `const fs=require('node:fs'); const cp=require('node:child_process');
 const args=process.argv.slice(2);
 fs.appendFileSync(process.env.CLQN_TEST_GIT_LOG,JSON.stringify(args)+'\\n');
 const network=args.some(arg=>['fetch','push','ls-remote'].includes(arg));
@@ -108,12 +108,11 @@ const extra=network?['-c','url.'+process.env.CLQN_TEST_REMOTE+'.insteadOf=https:
 const result=cp.spawnSync(process.env.CLQN_TEST_GIT,[...extra,...args],{stdio:'inherit'});
 process.exit(result.status??1);
 `,
-    { mode: 0o755 },
   );
-  await writeFile(
-    join(bin, 'gh'),
-    `#!${process.execPath}
-const fs=require('node:fs'); const args=process.argv.slice(2); let raw='';
+  await fakeProgram(
+    bin,
+    'gh',
+    `const fs=require('node:fs'); const args=process.argv.slice(2); let raw='';
 process.stdin.setEncoding('utf8'); process.stdin.on('data',chunk=>raw+=chunk);
 process.stdin.on('end',()=>{
  const body=raw?JSON.parse(raw):null;
@@ -127,9 +126,8 @@ process.stdin.on('end',()=>{
  }else process.exit(3);
 });
 `,
-    { mode: 0o755 },
   );
-  const cliEnv = { ...env, PATH: `${bin}:${process.env.PATH}` };
+  const cliEnv = { ...env, PATH: `${bin}${delimiter}${process.env.PATH}` };
   const linked = await execute(
     process.execPath,
     [...sourceNodeArgs, cli, '--api-url', apiUrl, '--json', 'repo', 'link'],

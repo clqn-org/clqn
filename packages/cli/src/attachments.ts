@@ -43,7 +43,7 @@ export function droppedPaths(text: string, platform = process.platform): string[
   const paths = words.map((path) => {
     if (path.startsWith('file://')) {
       try {
-        return fileURLToPath(path);
+        return fileURLToPath(path, { windows: platform === 'win32' });
       } catch {
         return '';
       }
