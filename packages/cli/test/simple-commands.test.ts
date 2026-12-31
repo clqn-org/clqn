@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { sourceNodeArgs } from '../../../scripts/test-node.js';
+import { fakeProgram, sourceNodeArgs, unixModes } from '../../../scripts/test-node.js';
 
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL('../src/index.ts', import.meta.url));
@@ -83,16 +83,18 @@ async function fixture(t: TestContext) {
   await mkdir(bin);
   const executions = join(directory, 'executions');
   for (const executable of ['git', 'gh'])
-    await writeFile(join(bin, executable), '#!/bin/sh\necho invoked >> "$CLQN_TEST_EXECUTIONS"\nexit 91\n', {
-      mode: 0o700,
-    });
+    await fakeProgram(
+      bin,
+      executable,
+      "require('node:fs').appendFileSync(process.env.CLQN_TEST_EXECUTIONS, 'invoked\\n'); process.exit(91);",
+    );
   const call = (args: string[], options: { profile?: string; token?: string } = {}) => {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       CLQN_CONFIG_DIR: join(directory, 'config'),
       CLQN_TOKEN: options.token ?? token,
       CLQN_CLAN_ID: clanId,
-      PATH: `${bin}:${process.env.PATH}`,
+      PATH: `${bin}${delimiter}${process.env.PATH}`,
       CLQN_TEST_EXECUTIONS: executions,
     };
     if (options.profile) env.CLQN_AGENT_PROFILE = options.profile;
@@ -164,7 +166,7 @@ test('agent setup saves a private profile that scopes later commands to the agen
   const [file] = await readdir(join(f.directory, 'config', 'agents'));
   const profile = join(f.directory, 'config', 'agents', file!);
   assert.ok(file?.endsWith(`-${agentId}.json`));
-  assert.equal((await stat(profile)).mode & 0o777, 0o600);
+  if (unixModes) assert.equal((await stat(profile)).mode & 0o777, 0o600);
   const saved = JSON.parse(await readFile(profile, 'utf8'));
   assert.equal(saved.token, f.agentToken);
   assert.equal(saved.runtime, 'codex');

@@ -25,10 +25,13 @@ Start from a clean checkout with Node.js 22.12+ and npm 10+. Update workspace ve
 npm ci
 npm test
 npm run typecheck
+npm run package:plugin
 npm run package:cli
 npm run test:package
 cp dist/clqn.rb Formula/clqn.rb
 ```
+
+`package:plugin` writes the new version and program into `plugins/clqn`. Commit the result: Claude Code and Codex install the plugin from `main`, and existing installs update when its version changes. A test fails when it is out of date.
 
 Packaging generates the formula's SHA-256. The package test installs the archive offline and checks CLI/MCP behavior. CI saves the tested Node.js 22 archive and formula in its `cli-release` artifact. If your local checksum differs, copy the artifact's `clqn.rb` to `Formula/clqn.rb` before tagging.
 

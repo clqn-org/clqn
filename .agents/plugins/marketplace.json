@@ -1,0 +1,12 @@
+{
+  "name": "clqn",
+  "interface": { "displayName": "clqn" },
+  "plugins": [
+    {
+      "name": "clqn",
+      "source": { "source": "local", "path": "./plugins/clqn" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_USE" },
+      "category": "Developer Tools"
+    }
+  ]
+}

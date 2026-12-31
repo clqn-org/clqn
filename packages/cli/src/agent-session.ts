@@ -1,51 +1,19 @@
 import { createHash } from 'node:crypto';
-import { constants, mkdirSync } from 'node:fs';
-import { access, readFile, stat } from 'node:fs/promises';
-import { delimiter, join, resolve } from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { agentRegistrationSchema, agentSchema, ClqnClient, modelIdSchema, type WorkerCommands } from '@clqn/shared';
 import { configDirectory, writePrivateJson } from './config.js';
+import { installedRuntimes, type Runtime, runtimeNames, runtimes } from './runtimes.js';
 import { parseWorkerModels, type WorkerModel, type WorkerSource } from './worker-models.js';
 import { applyWorkerProvider, stripWorkerProviderKeys } from './worker-providers.js';
 
-export const runtimes = ['codex', 'claude'] as const;
-export type Runtime = (typeof runtimes)[number];
-
-export const runtimeNames: Record<Runtime, string> = { claude: 'Claude Code', codex: 'Codex' };
+export { installedRuntimes, type Runtime, runtimeNames, runtimes };
 
 // The host's chosen runtime when it is installed and on; otherwise the first one that is.
 export function orchestratorRuntime(installed: Runtime[], off: Runtime[], backup: boolean, preferred?: Runtime) {
   if (preferred && installed.includes(preferred) && !off.includes(preferred)) return preferred;
   return installed.find((runtime) => !off.includes(runtime)) ?? (backup ? undefined : installed[0]);
-}
-
-// On Windows, spawning `claude` without a shell also runs claude.com or claude.exe, and the native Claude Code
-// installer adds only claude.exe to PATH.
-const programNames = (runtime: Runtime, platform: NodeJS.Platform) =>
-  platform === 'win32' ? [runtime, `${runtime}.com`, `${runtime}.exe`] : [runtime];
-
-async function installed(runtime: Runtime, path: string, platform: NodeJS.Platform) {
-  const directories = path.split(delimiter).filter(Boolean);
-  return Promise.any(
-    directories.flatMap((directory) =>
-      programNames(runtime, platform).map(async (name) => {
-        const file = resolve(directory, name);
-        await access(file, constants.X_OK);
-        if (!(await stat(file)).isFile()) throw new Error();
-      }),
-    ),
-  ).then(
-    () => true,
-    () => false,
-  );
-}
-
-// The agent CLIs on PATH, in the order the orchestrator prefers them.
-export async function installedRuntimes(
-  path = process.env.PATH ?? '',
-  platform = process.platform,
-): Promise<Runtime[]> {
-  const found = await Promise.all(runtimes.map((runtime) => installed(runtime, path, platform)));
-  return runtimes.filter((_, index) => found[index]);
 }
 
 // Agents the member turned off on this machine. Saving what is off keeps newly installed agents on.

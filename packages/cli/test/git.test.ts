@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { devNull, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { ClqnClient } from '@clqn/shared';
-import { sourceNodeArgs } from '../../../scripts/test-node.js';
+import { fakeProgram, installedProgram, noGitConfig, sourceNodeArgs } from '../../../scripts/test-node.js';
 import {
   commitWork,
   inspectPullRequest,
@@ -33,7 +33,7 @@ const git = async (cwd: string, args: string[]) =>
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 async function fixture(t: TestContext) {
-  const actualGit = (await execute('which', ['git'], { encoding: 'utf8' })).stdout.trim();
+  const actualGit = await installedProgram('git');
   const root = await realpath(await mkdtemp(join(tmpdir(), 'clqn-git-')));
   const saved = { ...process.env };
   t.after(async () => {
@@ -44,7 +44,7 @@ async function fixture(t: TestContext) {
   process.env.CLQN_CONFIG_DIR = join(root, 'config');
   delete process.env.CLQN_TOKEN;
   delete process.env.CLQN_CLAN_ID;
-  process.env.GIT_CONFIG_GLOBAL = devNull;
+  process.env.GIT_CONFIG_GLOBAL = noGitConfig;
   process.env.GIT_CONFIG_NOSYSTEM = '1';
   delete process.env.GIT_CONFIG_COUNT;
   const remote = join(root, 'remote.git');
@@ -66,8 +66,7 @@ async function fixture(t: TestContext) {
   await mkdir(bin);
   const logPath = join(root, 'commands.jsonl');
   const prPath = join(root, 'pr.json');
-  const ghScript = `#!${process.execPath}
-const fs = require('node:fs');
+  const ghScript = `const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.CLQN_TEST_LOG, JSON.stringify({file:'gh',args})+'\\n');
 const path = process.env.CLQN_TEST_PR;
@@ -83,8 +82,7 @@ else if(args[1] === 'merge') {
  }
 } else process.exit(1);
 `;
-  const gitScript = `#!${process.execPath}
-const fs = require('node:fs');
+  const gitScript = `const fs = require('node:fs');
 const cp = require('node:child_process');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.CLQN_TEST_LOG,JSON.stringify({file:'git',args})+'\\n');
@@ -94,11 +92,9 @@ const extra = network ? ['-c','url.'+process.env.CLQN_TEST_REMOTE+'.insteadOf=ht
 const result = cp.spawnSync(process.env.CLQN_TEST_GIT,[...extra,...args],{stdio:'inherit'});
 process.exit(result.status ?? 1);
 `;
-  await writeFile(join(bin, 'git'), gitScript);
-  await chmod(join(bin, 'git'), 0o755);
-  await writeFile(join(bin, 'gh'), ghScript);
-  await chmod(join(bin, 'gh'), 0o755);
-  process.env.PATH = `${bin}:${process.env.PATH}`;
+  await fakeProgram(bin, 'git', gitScript);
+  await fakeProgram(bin, 'gh', ghScript);
+  process.env.PATH = `${bin}${delimiter}${process.env.PATH}`;
   process.env.CLQN_TEST_GIT = actualGit;
   process.env.CLQN_TEST_REMOTE = remote;
   process.env.CLQN_TEST_LOG = logPath;
@@ -613,8 +609,11 @@ test('MCP automatically catches up main and stops syncing on stdin close or SIGT
     if (mode === 'stdin') child.stdin.end();
     else child.kill('SIGTERM');
     const [code, signal] = await closed;
-    assert.equal(code, 0);
-    assert.equal(signal, null);
+    // Windows ends a process on SIGTERM without letting it handle the signal.
+    if (mode === 'stdin' || process.platform !== 'win32') {
+      assert.equal(code, 0);
+      assert.equal(signal, null);
+    }
     assert.equal(stdout, '', 'sync diagnostics must not corrupt MCP stdout');
   }
 });

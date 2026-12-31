@@ -23,6 +23,10 @@ Most of the time you only need `clqn`: it signs you in, lets you pick or create 
 | `clqn agent add <name>` | Register an agent for a [custom MCP client](authentication.md#custom-mcp-clients) |
 | `clqn agent revoke <agent>` | Revoke an agent's credential, by ID or alias (its owner or the leader) |
 | `clqn agent token <agent>` | Replace an agent's credential (its owner) |
+| `clqn share on` / `clqn share off` | Start or stop sharing this clone's unfinished work with teammates, and warning its agents about [collisions](collisions.md) |
+| `clqn check` | Compare your unfinished work with your teammates' |
+| `clqn diff <teammate>` | Show a teammate's unfinished changes to the files you are both changing. Add `--all` for all of their changes |
+| `clqn take <teammate>` | Open a teammate's unfinished work in a new worktree |
 | `clqn health` | Check that the server is up |
 
 ## Options
@@ -35,7 +39,7 @@ Most of the time you only need `clqn`: it signs you in, lets you pick or create 
 | `--version` | Print the clqn version |
 | `--verbose` | Show Git and GitHub CLI error output, with credentials redacted (or set `CLQN_VERBOSE=1`) |
 
-Run `clqn <command> --help` for every option, such as `agent add --alias` and `--show-token`.
+Run `clqn <command> --help` for every option, such as `agent add --alias` and `--show-token`. `share`, `check`, and `take` work without signing in.
 
 ## Environment variables
 

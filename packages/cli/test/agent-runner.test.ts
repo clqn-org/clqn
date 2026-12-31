@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { devNull, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test, { type TestContext } from 'node:test';
@@ -19,6 +19,7 @@ import {
   type RepositoryReport,
   type TaskRepository,
 } from '@clqn/shared';
+import { fakeProgram, installedProgram, noGitConfig } from '../../../scripts/test-node.js';
 import { startAgentRunner } from '../src/agent-runner.js';
 import {
   agentCommand,
@@ -31,6 +32,7 @@ import {
   saveAgentProfile,
   saveBackupHosting,
 } from '../src/agent-session.js';
+import { checkCollisions, turnSharingOn, workspace } from '../src/collisions.js';
 import { parseWorkerModels } from '../src/worker-models.js';
 import { workerProviders } from '../src/worker-providers.js';
 
@@ -817,6 +819,139 @@ test('an approved worker receives a follow-up in its current process before comp
   assert.equal(reports[0]?.result?.text, 'Added support for the older runtime');
 });
 
+test('a worker shares its unfinished work and is warned about a collision before it finishes', async (t) => {
+  const f = await fixture(t);
+  const directory = await realpath(f.directory);
+  const workerId = randomUUID();
+  const taskId = randomUUID();
+  const slug = 'test/project';
+  const origin = `https://github.com/${slug}.git`;
+  await saveAgentProfile({ agentId: workerId, clanId, server, token: token('w'), runtime: 'claude' });
+  const saved = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  });
+  process.env.GIT_CONFIG_GLOBAL = noGitConfig;
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+  const actualGit = await installedProgram('git');
+  const git = async (cwd: string, ...args: string[]) =>
+    (await promisify(execFile)(actualGit, args, { cwd, encoding: 'utf8' })).stdout.trim();
+  const remote = join(directory, 'remote.git');
+  const project = join(directory, 'project');
+  const teammate = join(directory, 'teammate');
+  await git(directory, 'init', '--bare', '--initial-branch=main', remote);
+  await git(directory, 'clone', remote, project);
+  await git(project, 'config', 'user.email', 'test@example.com');
+  await git(project, 'config', 'user.name', 'Test');
+  await writeFile(join(project, 'shared.txt'), 'original\n');
+  await git(project, 'add', '.');
+  await git(project, 'commit', '-m', 'Base');
+  await git(project, 'push', 'origin', 'HEAD:main');
+  await git(directory, 'clone', remote, teammate);
+  await git(project, 'remote', 'set-url', 'origin', origin);
+  const bin = join(directory, 'bin');
+  await mkdir(bin);
+  // Redirect only Git transport to a local bare origin. Repository identity still uses the GitHub URL.
+  await fakeProgram(
+    bin,
+    'git',
+    `const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const transport = args.some(arg => ['ls-remote', 'fetch', 'push'].includes(arg));
+const config = transport ? ${JSON.stringify(['-c', `url.${remote}.insteadOf=${origin}`, '-c', 'protocol.file.allow=always'])} : [];
+process.exit(spawnSync(${JSON.stringify(actualGit)}, [...config, ...args], { stdio: 'inherit' }).status ?? 1);
+`,
+  );
+  process.env.PATH = `${bin}${delimiter}${process.env.PATH}`;
+
+  const bob = await turnSharingOn(await workspace(teammate), 'bob', undefined);
+  await writeFile(join(teammate, 'shared.txt'), 'from bob\n');
+  await checkCollisions(bob);
+  await turnSharingOn(await workspace(project), 'ann', undefined);
+
+  const transitions: string[] = [];
+  const api = {
+    whoami: async () => ({ id: userId, email: 'member@example.com' }),
+    listAgents: async () => ({ agents: [agent(workerId, 'worker')] }),
+    repositories: async () => ({ repositories: [{ slug }] }),
+  } as unknown as ClqnClient;
+  const workerApi = {
+    transitionTask: async (_clan: string, _id: string, action: string) => transitions.push(action),
+    task: async () => ({ id: taskId, description: 'Change the shared file', repository: null }),
+    reportChatUsage: async () => ({}),
+    chatFollowups: async (_clan: string, _id: string, after: number) => ({ messages: [], next: after }),
+  } as unknown as ClqnClient;
+  const runner = startAgentRunner({
+    api,
+    server,
+    clanId,
+    project,
+    spawn: f.spawn,
+    runtimes: async () => ['claude'],
+    agentClient: () => workerApi,
+    unfinished: () => [{ name: 'cam', label: 'docs', branch: 'docs', files: ['README.md'], collides: false }],
+  });
+  t.after(() => runner.stop());
+  runner.update(
+    chatState({
+      orchestration: { activeHost: 'leader@example.com', backup: false, eligible: false },
+      work: { pending: null, ready: [] },
+      runs: [
+        {
+          messageId: randomUUID(),
+          title: 'Reword the shared file',
+          worker: 'Claude Code',
+          workerId,
+          estimatedTokens: 500,
+          taskId,
+          status: 'queued',
+          tokens: null,
+        },
+      ],
+    }),
+  );
+  const slowly = async (condition: () => boolean) => {
+    const deadline = Date.now() + 60_000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, `condition was not reached · ${runner.status()}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  await slowly(() => Boolean(f.spawned[0]?.child.input.includes('\n')));
+  const { child, cwd } = f.spawned[0]!;
+  child.stdin.once('end', () => child.finish(0));
+  const inputs = () =>
+    child.input
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  const finish = (uuid: string) =>
+    child.stdout.write(
+      `${JSON.stringify({ type: 'result', result: 'Done', user_message_uuids: [uuid], usage: { input_tokens: 1, output_tokens: 1 } })}\n`,
+    );
+  assert.notEqual(cwd, project);
+  assert.match(inputs()[0].message.content, /changing these files right now[\s\S]*- cam \(docs\): README\.md/);
+  await writeFile(join(cwd, 'shared.txt'), 'from the worker\n');
+  finish(inputs()[0].uuid);
+  await slowly(() => inputs().length === 2);
+  assert.match(inputs()[1].message.content, /bob \(\S+\) changed the same lines in shared\.txt/);
+  assert.match(runner.status() ?? '', /Reword the shared file: Collides with bob/);
+  assert.deepEqual(transitions, ['claim'], 'the task stays open while the worker responds');
+  assert.equal(
+    await git(remote, 'for-each-ref', '--format=%(contents:subject)', 'refs/clqn/wip/ann'),
+    'Reword the shared file',
+  );
+
+  // The worker backs out, so nothing is left to publish and its snapshot is withdrawn.
+  await writeFile(join(cwd, 'shared.txt'), 'original\n');
+  finish(inputs()[1].uuid);
+  await slowly(() => transitions.length === 2);
+  assert.deepEqual(transitions, ['claim', 'complete']);
+  assert.equal(await git(remote, 'for-each-ref', 'refs/clqn/wip/ann'), '');
+  assert.equal(await readFile(join(teammate, 'shared.txt'), 'utf8'), 'from bob\n');
+});
+
 test('a worker that spends past the member’s token limit is stopped and its usage reported', async (t) => {
   const f = await fixture(t);
   const workerId = randomUUID();
@@ -1354,12 +1489,12 @@ test('a finished provider worker reuses its PR after a failed report and a resta
   const origin = `https://github.com/${slug}.git`;
   const url = `https://github.com/${slug}/pull/7`;
   const execute = promisify(execFile);
-  const actualGit = (await execute('which', ['git'])).stdout.trim();
+  const actualGit = await installedProgram('git');
   const git = async (cwd: string, ...args: string[]) =>
     (
       await execute(actualGit, args, {
         cwd,
-        env: { ...process.env, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' },
+        env: { ...process.env, GIT_CONFIG_GLOBAL: noGitConfig, GIT_CONFIG_NOSYSTEM: '1' },
       })
     ).stdout.trim();
   const remote = join(f.directory, 'remote.git');
@@ -1378,22 +1513,21 @@ test('a finished provider worker reuses its PR after a failed report and a resta
   const marker = join(f.directory, 'pr-created');
   await mkdir(bin);
   // Redirect only Git transport to a local bare origin. Repository identity still uses the GitHub URL.
-  await writeFile(
-    join(bin, 'git'),
-    `#!${process.execPath}
-const { spawnSync } = require('node:child_process');
+  await fakeProgram(
+    bin,
+    'git',
+    `const { spawnSync } = require('node:child_process');
 const args = process.argv.slice(2);
 const transport = args.some(arg => ['ls-remote', 'fetch', 'push'].includes(arg));
 const config = transport ? ${JSON.stringify(['-c', `url.${remote}.insteadOf=${origin}`, '-c', 'protocol.file.allow=always'])} : [];
-const result = spawnSync(${JSON.stringify(actualGit)}, [...config, ...args], { stdio: 'inherit', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: ${JSON.stringify(devNull)} } });
+const result = spawnSync(${JSON.stringify(actualGit)}, [...config, ...args], { stdio: 'inherit', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: ${JSON.stringify(noGitConfig)} } });
 process.exit(result.status ?? 1);
 `,
-    { mode: 0o700 },
   );
-  await writeFile(
-    join(bin, 'gh'),
-    String.raw`#!${process.execPath}
-const { execFileSync } = require('node:child_process');
+  await fakeProgram(
+    bin,
+    'gh',
+    String.raw`const { execFileSync } = require('node:child_process');
 const { appendFileSync, existsSync } = require('node:fs');
 const marker = ${JSON.stringify(marker)};
 const pr = ${JSON.stringify({ number: 7, url, state: 'OPEN', headRefName: branch, headRepository: { nameWithOwner: slug }, baseRefName: 'main', isCrossRepository: false, mergeCommit: null, statusCheckRollup: [] })};
@@ -1406,7 +1540,6 @@ switch (process.argv[3]) {
   default: process.exit(1);
 }
 `,
-    { mode: 0o700 },
   );
   const previousPath = process.env.PATH;
   process.env.PATH = `${bin}${delimiter}${previousPath}`;

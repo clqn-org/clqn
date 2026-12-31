@@ -19,12 +19,14 @@ import {
 import type { AgentChoices } from './agent-runner.js';
 import { checkOrchestratorModel, orchestratorRuntime, type Runtime, runtimeNames, runtimes } from './agent-session.js';
 import { clipboardImage, droppedPaths, filesExist, readAttachment } from './attachments.js';
+import type { ChatCollisions } from './chat-collisions.js';
 import {
   backupHostingField,
   characters,
   chatFrame,
   claudeModelAliases,
   clip,
+  collisionsField,
   deleteClanField,
   type Frame,
   hostAgentField,
@@ -38,6 +40,7 @@ import {
   settingsFields,
   settingsLines,
   settingText,
+  sharingFrame,
   threaded,
   transcriptColumns,
   workerModelsField,
@@ -46,6 +49,7 @@ import { type LandingFrame, type LandingView, openLinkAt } from './landing.js';
 import { metricsFrame } from './metrics-view.js';
 import { chatMerger, chatPullRequests, pullRequestKey, pullRequestsFrame } from './pull-requests.js';
 import { leftoverNotice } from './setup.js';
+import type { Offer } from './sharing.js';
 import { mouseReportReader, terminalSizeNotice, terminalText } from './terminal.js';
 import { parseWorkerModels, type WorkerModel } from './worker-models.js';
 
@@ -128,6 +132,8 @@ export async function runChat(
     repositoryStatus?: () => string | undefined;
     // Draws the settings shown before joining a session on the landing page; Esc there returns 'back'.
     page?: (view: { columns: number; rows: number; color: boolean; content: LandingView['content'] }) => LandingFrame;
+    // What this clone knows about everyone's unfinished work.
+    collisions?: Omit<ChatCollisions, 'stop'>;
     // Deletes this clan; returns the repositories whose webhooks could not be removed.
     deleteClan?: () => Promise<{ webhooksLeft: string[] }>;
   },
@@ -166,6 +172,8 @@ export async function runChat(
   let paste: string | undefined;
   let metrics: { window: ChatMetricsWindow; data?: ChatMetrics; at: number } | undefined;
   let reviews: { selected?: string } | undefined;
+  // What turning on collision warnings would share, while the member decides.
+  let sharing: { offer: Offer; readable: boolean } | undefined;
   // The running task whose stop waits for y/n, and where the sidebar's Stop labels were last drawn.
   let stopping: ChatRun | undefined;
   let stopTargets: StopTarget[] = [];
@@ -249,6 +257,7 @@ export async function runChat(
       stopping = undefined;
     const background = [
       agents?.status(),
+      options?.collisions?.status(),
       orchestration && !host && state?.queued ? 'Orchestrator offline · messages saved' : undefined,
       options?.repositoryStatus?.(),
     ]
@@ -257,6 +266,7 @@ export async function runChat(
     const settings = setup && {
       ...setup,
       backupHosting: backupHosting(),
+      collisions: options?.collisions?.enabled(),
       orchestratorRuntime: modelRuntime(),
       action: busy
         ? 'Connecting…'
@@ -287,6 +297,7 @@ export async function runChat(
       approval,
       approvalFocused,
       hasPullRequests: pullRequests.length > 0,
+      unfinished: options?.collisions?.unfinished(),
       reply,
       stoppable,
       stopping: stopping?.taskId,
@@ -337,8 +348,16 @@ export async function runChat(
         requests: pullRequests,
         selected: reviews.selected,
         status: merger.status(reviews.selected),
+        collisions: options?.collisions?.requestCollisions(reviews.selected?.split(':')[1] ?? ''),
+        comparing: options?.collisions?.comparing(),
         notice,
       });
+    if (sharing) {
+      const page = sharingFrame({ columns: columns(), rows: rows(), color, terms: sharing.offer.terms });
+      sharing.readable = page.readable;
+      pageLinks = [];
+      frame = page;
+    }
     // Draw in one write to keep polling from moving the input cursor or scrolling the shell.
     const screen = frame.lines.map((line, index) => `\x1b[${index + 1};1H\x1b[2K${line}`).join('');
     const cursor = frame.cursor ? `\x1b[${frame.cursor.row + 1};${frame.cursor.column + 1}H\x1b[?25h` : '';
@@ -369,6 +388,28 @@ export async function runChat(
     if (setup?.field === backupHostingField && backupHosting() === undefined) setup.field = 6;
     agents?.update(next);
     merger.update(chatPullRequests(next));
+    compareRequests();
+  }
+
+  // Only while the pull request screen is open, because comparing fetches from origin.
+  function compareRequests() {
+    if (!reviews) return;
+    options?.collisions?.compare(
+      chatPullRequests(state)
+        .filter(({ repository }) => repository.state === 'open')
+        // The request on screen comes first.
+        .sort(
+          (a, b) => Number(pullRequestKey(b) === reviews?.selected) - Number(pullRequestKey(a) === reviews?.selected),
+        )
+        .map(({ title, repository: { prNumber, headSha, branch, baseBranch, slug } }) => ({
+          title,
+          number: prNumber,
+          headSha,
+          branch,
+          baseBranch,
+          slug,
+        })),
+    );
   }
 
   async function loadMetrics() {
@@ -646,6 +687,28 @@ export async function runChat(
     }
   }
 
+  // Turning on shows the terms first. The answer comes from sharingKey.
+  async function toggleCollisions(agreed?: Offer) {
+    const collisions = options?.collisions;
+    const on = collisions?.enabled();
+    if (busy || !collisions || on === undefined || columns() < 28 || rows() < 12) return;
+    busy = true;
+    try {
+      if (!on && !agreed) {
+        sharing = { offer: await collisions.offer(), readable: false };
+        return;
+      }
+      notice = on ? 'Turning collisions off…' : 'Turning collisions on…';
+      draw();
+      notice = on ? await collisions.turnOff() : await collisions.turnOn(agreed!);
+    } catch (error) {
+      notice = help(error);
+    } finally {
+      busy = false;
+      draw();
+    }
+  }
+
   async function attach(read: () => Promise<ChatAttachmentInput | undefined>) {
     try {
       const file = await read();
@@ -741,6 +804,7 @@ export async function runChat(
       setup.plannerText !== undefined,
       runtime !== undefined,
       setup.agents?.workerModels !== undefined,
+      options?.collisions?.enabled() !== undefined,
     );
     const value = settingText(setup, setup.field, runtime);
     const chars = characters(value ?? '');
@@ -798,6 +862,7 @@ export async function runChat(
       if (setup.inviteText !== undefined && setup.field === 6) void invite();
       else if (setup.field === deleteClanField) void removeClan();
       else if (setup.field === backupHostingField) void toggleBackupHosting();
+      else if (setup.field === collisionsField) void toggleCollisions();
       else if (setup.field === settingsRows(setup) - 2) void save();
       else if (setup.field === settingsRows(setup) - 1) {
         result = 'sign-out';
@@ -826,6 +891,7 @@ export async function runChat(
     } else if (key.name === 'f6') {
       const first = chatPullRequests(state)[0];
       reviews = first ? { selected: pullRequestKey(first) } : {};
+      compareRequests();
       approvalFocused = false;
     } else if (['f3', 'tab'].includes(key.name ?? '') && state?.approvals.length) {
       approvalFocused = !approvalFocused;
@@ -907,6 +973,16 @@ export async function runChat(
     }
   }
 
+  function sharingKey(text: string, key: Key) {
+    if (!sharing) return;
+    const { offer, readable } = sharing;
+    if (key.name === 'escape' || /^n$/i.test(text)) sharing = undefined;
+    else if (!key.ctrl && !key.meta && /^y$/i.test(text) && readable) {
+      sharing = undefined;
+      void toggleCollisions(offer);
+    }
+  }
+
   function reviewKey(text: string, key: Key) {
     if (!reviews) return;
     if (key.name === 'escape' || key.name === 'f6') {
@@ -952,7 +1028,8 @@ export async function runChat(
     // macOS sends F-keys to brightness and volume unless fn is held, so each has a Ctrl alternative.
     const fKey = key.ctrl ? ctrlShortcuts[key.name ?? ''] : undefined;
     if (fKey) key = { ...key, ctrl: false, name: fKey };
-    if (metrics) {
+    if (sharing) sharingKey(text ?? '', key);
+    else if (metrics) {
       if (key.name === 'escape' || key.name === 'f5') metrics = undefined;
       else if (key.name === 't' || key.name === 'tab') {
         metrics = { window: metrics.window === '24h' ? '7d' : '24h', at: 0 };

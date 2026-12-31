@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { sourceNodeArgs } from '../../../scripts/test-node.js';
+import { sourceNodeArgs, unixModes } from '../../../scripts/test-node.js';
 import { writeConfig } from '../src/config.js';
 
 const run = promisify(execFile);
@@ -240,8 +240,10 @@ test('CLI saved credentials and clan selection are API-scoped private configurat
   await f.signIn();
   const filename = (await readdir(f.directory)).find((name) => name.endsWith('.json'));
   assert.ok(filename);
-  assert.equal((await stat(f.directory)).mode & 0o777, 0o700);
-  assert.equal((await stat(join(f.directory, filename))).mode & 0o777, 0o600);
+  if (unixModes) {
+    assert.equal((await stat(f.directory)).mode & 0o777, 0o700);
+    assert.equal((await stat(join(f.directory, filename))).mode & 0o777, 0o600);
+  }
   assert.equal(JSON.parse(await readFile(join(f.directory, filename), 'utf8')).token, f.token);
   assert.deepEqual(JSON.parse((await f.call(['whoami', '--json'])).stdout), f.user);
   assert.deepEqual(

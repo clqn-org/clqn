@@ -1,7 +1,8 @@
 import type { ChatMergeRequest, ChatState, ClqnClient, TaskRepository } from '@clqn/shared';
 import type { Frame } from './chat-view.js';
 import { mergePullRequest } from './git.js';
-import { clip, painter, plain } from './text.js';
+import type { RequestResult } from './pull-request-collisions.js';
+import { clip, painter, plain, type Tone } from './text.js';
 
 interface PullRequest extends ChatMergeRequest {
   repository: TaskRepository & { headSha: string; prNumber: number };
@@ -48,6 +49,9 @@ export function pullRequestsFrame(view: {
   requests: PullRequest[];
   selected?: string | undefined;
   status?: string | undefined;
+  // What the selected request cannot be merged with. Undefined while that is being worked out.
+  collisions?: RequestResult | undefined;
+  comparing?: boolean | undefined;
   notice?: string | undefined;
 }): Frame {
   const { columns, rows } = view;
@@ -73,6 +77,8 @@ export function pullRequestsFrame(view: {
       line(`Base ${repository.baseBranch}`),
       paint(view.links ? `\x1b]8;;${url}\x1b\\${label}\x1b]8;;\x1b\\` : label, 'accent'),
     );
+    if (repository.state === 'open')
+      lines.push(...collisionLines(view, rows - lines.length - 3).map(([text, tone]) => paint(line(text), tone)));
   } else {
     lines.push(view.requests.length ? 'List changed · ↑↓ Choose' : 'No pull requests yet');
   }
@@ -82,6 +88,34 @@ export function pullRequestsFrame(view: {
     paint(line('↑↓ Choose · Esc Back'), 'muted'),
   );
   return { lines };
+}
+
+// Other open work this request collides with, in the rows left between its details and the keys.
+function collisionLines(
+  { collisions: result, comparing }: { collisions?: RequestResult | undefined; comparing?: boolean | undefined },
+  room: number,
+): [string, Tone][] {
+  if (room < 1) return [];
+  if (!result) return comparing ? [['Comparing with other open work…', 'muted']] : [];
+  const { collisions, unchecked } = result;
+  const gaps: [string, Tone][] = unchecked.length ? [[`Not compared: ${unchecked.join('; ')}`, 'muted']] : [];
+  if (!collisions.length)
+    return gaps.length
+      ? ([['No collisions found, but not everything was compared', 'muted'], ...gaps] as [string, Tone][]).slice(
+          0,
+          room,
+        )
+      : [['Fits with all other open work', 'muted']];
+  // Approving stays possible in the smallest terminal, so say something there too.
+  if (room === 1 && collisions.length > 1)
+    return [[`! ${collisions.length} collisions with other open work`, 'warning']];
+  const shown = collisions.length > room ? collisions.slice(0, room - 1) : collisions;
+  const more = collisions.length - shown.length;
+  return [
+    ...shown.map((text): [string, Tone] => [`! ${text}`, 'warning']),
+    ...(more ? [[`! and ${more} more`, 'warning'] as [string, Tone]] : []),
+    ...gaps,
+  ].slice(0, room);
 }
 
 // The server retains approvals across sessions. GitHub operations use the current leader's own GitHub CLI login.

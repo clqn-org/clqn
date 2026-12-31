@@ -2,6 +2,13 @@
 
 [GitHub Releases](https://github.com/clqn-org/clqn/releases) holds the full release notes and installation archives. The entries below summarize published releases.
 
+## Unreleased
+
+- Find out that unfinished work collides before anyone commits. `clqn share on` compares your uncommitted work with your teammates', including whether it still builds together, and warns Claude Code, Codex, and clqn's workers. `clqn check` shows the result, `clqn diff <teammate>` shows someone's changes, and `clqn take <teammate>` opens their unfinished work. Chat offers this once per clone, and **Collisions** in settings switches it.
+- Install clqn as a plugin in Claude Code or Codex. It works without the terminal app or an account, and stops an edit once, before it is written, when it would conflict with a teammate's unfinished work.
+- The orchestrator and workers know which files other people are changing, and steer around them.
+- The chat sidebar lists unfinished work, and the pull request screen shows which other open work a request conflicts with or breaks the build with.
+
 ## [0.5.0](https://github.com/clqn-org/clqn/releases/tag/v0.5.0) · 2026-12-01
 
 - Attach images and PDFs to chat messages by dragging a file onto the terminal, pasting its path, or pressing Ctrl+V for a clipboard image. The orchestrator sees attached images, and workers get every file from their task.

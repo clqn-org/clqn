@@ -1,0 +1,12 @@
+{
+  "name": "clqn",
+  "description": "Keep your team's coding agents out of each other's way",
+  "owner": { "name": "clqn", "url": "https://clqn.org/" },
+  "plugins": [
+    {
+      "name": "clqn",
+      "source": "./plugins/clqn",
+      "description": "Warns your agent when a teammate's unfinished work collides with yours, before anyone commits"
+    }
+  ]
+}
