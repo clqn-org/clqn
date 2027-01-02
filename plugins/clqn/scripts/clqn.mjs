@@ -3390,7 +3390,7 @@ import {
   rename,
   rm as rm5,
   stat as stat4,
-  utimes,
+  utimes as utimes2,
   writeFile as writeFile5
 } from "node:fs/promises";
 import { basename as basename3, dirname as dirname4, join as join5 } from "node:path";
@@ -3555,7 +3555,7 @@ async function checkAgreement(commonDir, terms, code) {
 
 // packages/cli/src/collisions.ts
 import { createHash as createHash3, randomBytes as randomBytes2, randomUUID as randomUUID2 } from "node:crypto";
-import { access as access2, copyFile, lstat as lstat3, mkdir as mkdir2, readFile as readFile3, realpath as realpath3, rm as rm3, stat as stat2, writeFile as writeFile3 } from "node:fs/promises";
+import { access as access2, copyFile, lstat as lstat3, mkdir as mkdir2, readFile as readFile3, realpath as realpath3, rm as rm3, stat as stat2, utimes, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join3 } from "node:path";
 import { setTimeout as delay2 } from "node:timers/promises";
 
@@ -3862,14 +3862,22 @@ async function publishedParents(work, signal) {
   if (boundary.length === 1) return boundary;
   return lines(await git(work.root, ["merge-base", "--independent", ...boundary], signal));
 }
+async function copyIndex(from, to) {
+  try {
+    const { mtimeMs } = await stat2(from);
+    await copyFile(from, to);
+    const written = Math.floor(mtimeMs / 1e3);
+    await utimes(to, written, written);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+}
 async function snapshot(work, signal) {
   if (await git(work.root, ["ls-files", "--unmerged"], signal)) return void 0;
   const index = join3(work.gitDir, `clqn-index-${randomUUID2()}`);
   const options = { env: { GIT_INDEX_FILE: index } };
   try {
-    await copyFile(join3(work.gitDir, "index"), index).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-    });
+    await copyIndex(join3(work.gitDir, "index"), index);
     await git(work.root, ["add", "--update", "--", "."], signal, options);
     const shared = await git(work.root, ["write-tree"], signal, options);
     const found = await gitFields(work.root, ["ls-files", "--others", "--exclude-standard", "-z"], signal, options);
@@ -4635,7 +4643,7 @@ async function alone(directory, event, task) {
   try {
     do {
       await rm5(again, { force: true });
-      await utimes(lock, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date());
+      await utimes2(lock, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date());
       await task();
     } while (await access4(again).then(
       () => true,

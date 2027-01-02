@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { access, copyFile, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, copyFile, lstat, mkdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { breaksTogether, isBuildInput } from './collision-build.js';
@@ -172,15 +172,26 @@ interface Snapshot {
   unshared: string[];
 }
 
+// Git reads a file again when it changed as late as the index was written, because its size and time may look the same.
+// A copy with a newer time would turn that off and miss such an edit.
+async function copyIndex(from: string, to: string) {
+  try {
+    const { mtimeMs } = await stat(from);
+    await copyFile(from, to);
+    const written = Math.floor(mtimeMs / 1000);
+    await utimes(to, written, written);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
 // Writes the working tree to Git's object store through a copy of the index.
 async function snapshot(work: Workspace, signal?: AbortSignal): Promise<Snapshot | undefined> {
   if (await git(work.root, ['ls-files', '--unmerged'], signal)) return undefined;
   const index = join(work.gitDir, `clqn-index-${randomUUID()}`);
   const options = { env: { GIT_INDEX_FILE: index } };
   try {
-    await copyFile(join(work.gitDir, 'index'), index).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
+    await copyIndex(join(work.gitDir, 'index'), index);
     await git(work.root, ['add', '--update', '--', '.'], signal, options);
     const shared = await git(work.root, ['write-tree'], signal, options);
     const found = await gitFields(work.root, ['ls-files', '--others', '--exclude-standard', '-z'], signal, options);
